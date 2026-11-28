@@ -35,6 +35,13 @@ COPIED FROM ASAL (main_opt.py defaults unless said otherwise):
               in 0.1.6, tell() never recomputes D from C (diag_eigen_decomp returns the old D), so sampling stays
               isotropic with only the global step size adapting. That is what ASAL ran, so it is kept.
   random      substrate.default_params: offsets ~ N(0, 0.1^2) per dimension, i.e. ASAL's random genome.
+  softmax     --coef-softmax (default 0, as main_opt.py): adds asal_metrics.calc_supervised_target_softmax_score
+              (temperature 0.01), which their comment calls "not part of the original ASAL": it pays only when frame k
+              matches keyframe k better than the other keyframes. Their notebook's temporal example uses 0.1.
+  Softmax arm (11-28):  run --out RUNS/asal-target-urchin-sm ... --coef-softmax 0.1 --random 0
+  Render check (11-28, ours): rendercheck --run RUNS/asal-target-urchin --backend auto   # Colab, ~10 min; no search.
+      Re-scores finished worlds with colour removed (grey, grey + histogram matched to the keyframes, edges) and with
+      channel order averaged out; dry run: rendercheck --run ~/at-dry/run --fm fake --draws 2
 
 CHANGED FOR MACE, AND WHY:
   substrate   MaCE-Lenia (9 kernels, 3 channels, 160 x 160, R 13) instead of LeniaBreeder Lenia: the domain of the
@@ -256,6 +263,28 @@ def target_loss(z: np.ndarray, zt: np.ndarray) -> float:
     return float(-np.diag(zt @ z.T).mean())
 
 
+def softmax_loss(z: np.ndarray, zt: np.ndarray, temp: float = 0.01) -> float:
+    """asal_metrics.calc_supervised_target_softmax_score ("not part of the original ASAL", their comment): frame k must
+    match keyframe k better than the other keyframes (rows) and better than the other frames (columns). Same maths
+    as theirs, written with log-sum-exp instead of log(softmax) for numerical safety."""
+    T, T2 = len(z), len(zt)
+    assert T % T2 == 0
+    S = np.tile(zt, (T // T2, 1)) @ z.T / temp
+    d = np.diag(S)
+    l1 = -(d - (S.max(1) + np.log(np.exp(S - S.max(1, keepdims=True)).sum(1))))
+    l2 = -(d - (S.max(0) + np.log(np.exp(S - S.max(0, keepdims=True)).sum(0))))
+    return float((l1.mean() + l2.mean()) / 2)
+
+
+def total_loss(z: np.ndarray, zt: np.ndarray, s: dict) -> tuple[float, float, float]:
+    """main_opt.py: loss = coef_prompt * prompt loss + coef_softmax * softmax loss (coef_prompt = 1, coef_oe = 0).
+    Runs started before 11-28 have no coef_softmax in their settings: 0, i.e. the prompt loss alone."""
+    lp = target_loss(z, zt)
+    c = s.get("coef_softmax", 0.0)
+    ls = softmax_loss(z, zt, s.get("temp_softmax", 0.01)) if c else 0.0
+    return lp + c * ls, lp, ls
+
+
 # ---------- setup shared by run and eval ----------
 
 def load_center(spec: str, a) -> tuple:
@@ -294,16 +323,31 @@ def setup(st: dict, fm: str):
 
 
 def evaluate(G: np.ndarray, geno: Genome, clip: AsalClip, zt: np.ndarray, s: dict, batch: int) -> tuple:
-    """Genomes (B, n) -> losses (B,), keyframe tiles (B, K, 224, 224, 3)."""
+    """Genomes (B, n) -> losses (B, 3: total, prompt, softmax), keyframe tiles (B, K, 224, 224, 3)."""
     losses, tiles = [], []
     for k in range(0, len(G), batch):
         pairs = [geno.express(g) for g in G[k:k + batch]]
         F = rollout([r for r, _ in pairs], np.stack([w for _, w in pairs]), s["steps"], s["K"], s["size"])
         for f in F:
             t = [view(x, s["crop"]) for x in f]
-            losses.append(target_loss(clip(t), zt))
+            losses.append(total_loss(clip(t), zt, s))
             tiles.append(np.stack(t))
     return np.array(losses), np.stack(tiles)
+
+
+def outlines(A: np.ndarray, R: float) -> int:
+    """Separate bodies by their outline (11-28): total mass blurred by R/2 cells, cells above 10% of its 99.5th
+    percentile, torus components of at least (R/2)^2 cells. mace_qd.n_bodies counts the bright spots inside a body
+    too (the urchin run's ES best: one body, 1-6 'bodies'); this counts only what is separated by empty space."""
+    from lenia import seeds
+    m = seeds._blur(A.sum(0).astype(np.float64), R / 2)
+    mask = m > 0.1 * max(float(np.percentile(m, 99.5)), 1e-9)
+    if not mask.any():
+        return 0
+    from lenia.mace import bodies
+    lab = bodies(mask)
+    _, area = np.unique(lab[mask], return_counts=True)
+    return int((area >= (R / 2) ** 2).sum())
 
 
 def strip(rows: list, path: Path, px: int = 112) -> None:
@@ -345,7 +389,8 @@ def run(a) -> None:
         rule, cs, wid = load_center(a.center, a)
         s = {"size": a.size or cs["size"], "R": cs["R"], "start_seed": cs["start_seed"], "steps": a.steps,
              "K": a.keyframes, "crop": a.crop if a.crop else (a.size or cs["size"]) // 2, "pop": a.pop,
-             "sigma": a.sigma, "clip1": 1.0, "random": a.random, "seed": a.seed, "fm": a.fm}
+             "sigma": a.sigma, "clip1": 1.0, "random": a.random, "seed": a.seed, "fm": a.fm,
+             "coef_softmax": a.coef_softmax, "temp_softmax": a.temp_softmax}
         st = {"args": {"target": a.target, "center": a.center, "iters": a.iters or 1000}, "settings": s,
               "center_id": wid, "center_rule": rule.to_dict(), "it": 0, "sims": 0}
     s, iters = st["settings"], st["args"]["iters"]
@@ -361,18 +406,20 @@ def run(a) -> None:
         best, rbest = dict(np.load(out / "best.npz")), dict(np.load(out / "random_best.npz"))
     else:
         l0, t0 = evaluate(np.zeros((1, geno.n)), geno, clip, zt, s, 1)
-        save_npz(out / "start.npz", genome=np.zeros(geno.n, np.float32), loss=l0[0], tiles=t0[0])
-        best = {"genome": np.zeros(geno.n, np.float32), "loss": np.float64(np.inf), "tiles": t0[0]}
+        save_npz(out / "start.npz", genome=np.zeros(geno.n), loss=l0[0][0], parts=l0[0], tiles=t0[0])
+        best = {"genome": np.zeros(geno.n), "loss": np.float64(np.inf), "parts": l0[0], "tiles": t0[0]}
         rbest = dict(best)
-        st["start_loss"] = float(l0[0])
+        st["start_loss"] = float(l0[0][0])
+        st["start_parts"] = [float(x) for x in l0[0]]
         st["keyframe_index"] = kidx
         print(f"genome: {geno.n_dyn} dynamics + {geno.n - geno.n_dyn} pattern numbers; start world loss "
-              f"{l0[0]:.4f}; {iters} iterations x ({s['pop']} + {s['random']} random) simulations", file=sys.stderr)
-    newlog = not (out / "log.csv").exists()
-    logf = open(out / "log.csv", "a", newline="")
-    log = csv.writer(logf)
-    if newlog:
-        log.writerow(["it", "sims", "es_min", "es_mean", "es_best", "random_min", "random_best", "sigma_scale", "sec"])
+              f"{l0[0][0]:.4f} (prompt {l0[0][1]:.4f}, softmax {l0[0][2]:.4f} x {s.get('coef_softmax', 0)}); "
+              f"{iters} iterations x ({s['pop']} + {s['random']} random) simulations", file=sys.stderr)
+    # the log lives in state.json and is rewritten to log.csv at every checkpoint (11-28: the urchin run's appended
+    # log.csv lost iterations 1-910 on a Drive resume; appending also repeated rows after a resume)
+    st.setdefault("log", [])
+    del st["log"][st["it"]:]                                   # rows after the last checkpoint are redone
+    head = ["it", "sims", "es_min", "es_mean", "es_best", "random_min", "random_best", "sigma_scale", "sec"]
     start0 = np.load(out / "start.npz")
 
     def checkpoint():
@@ -381,6 +428,9 @@ def run(a) -> None:
         save_npz(out / "random_best.npz", **rbest)
         st["rng"] = rng.bit_generator.state
         st["best_loss"], st["random_best_loss"] = float(best["loss"]), float(rbest["loss"])
+        with open(out / "log.tmp.csv", "w", newline="") as f:
+            csv.writer(f).writerows([head] + st["log"])
+        (out / "log.tmp.csv").replace(out / "log.csv")
         tmp = out / "state.tmp.json"
         tmp.write_text(json.dumps(st, indent=1, default=float))
         tmp.replace(out / "state.json")
@@ -393,26 +443,26 @@ def run(a) -> None:
         X = es.ask(rng)
         Xr = rng.normal(0, 0.1, (s["random"], geno.n)) if s["random"] else np.zeros((0, geno.n))
         L, T = evaluate(np.concatenate([X, Xr]), geno, clip, zt, s, a.batch or (s["pop"] + s["random"]))
-        le, lr = L[:s["pop"]], L[s["pop"]:]
+        le, lr = L[:s["pop"], 0], L[s["pop"]:, 0]
         es.tell(X, le)
         i = int(np.argmin(le))
-        if le[i] < best["loss"]:
-            best = {"genome": X[i].astype(np.float32), "loss": np.float64(le[i]), "tiles": T[i]}
+        if le[i] < best["loss"]:                                   # genomes kept in float64 (11-28: float32 broke replay)
+            best = {"genome": X[i].copy(), "loss": np.float64(le[i]), "parts": L[i], "tiles": T[i]}
         if len(lr) and lr.min() < rbest["loss"]:
             j = int(np.argmin(lr))
-            rbest = {"genome": Xr[j].astype(np.float32), "loss": np.float64(lr[j]), "tiles": T[s["pop"] + j]}
+            rbest = {"genome": Xr[j].copy(), "loss": np.float64(lr[j]), "parts": L[s["pop"] + j], "tiles": T[s["pop"] + j]}
         st["it"] += 1
         st["sims"] += len(L)
-        log.writerow([st["it"], st["sims"], f"{le.min():.5f}", f"{le.mean():.5f}", f"{es.s['best_fitness']:.5f}",
-                      f"{lr.min():.5f}" if len(lr) else "", f"{float(rbest['loss']):.5f}" if len(lr) else "",
-                      f"{es.s['sigma_scale']:.5f}", f"{time.time() - t0:.1f}"])
-        logf.flush()
+        st["log"].append([st["it"], st["sims"], round(float(le.min()), 5), round(float(le.mean()), 5),
+                          round(float(es.s["best_fitness"]), 5), round(float(lr.min()), 5) if len(lr) else "",
+                          round(float(rbest["loss"]), 5) if len(lr) else "", round(es.s["sigma_scale"], 5),
+                          round(time.time() - t0, 1)])
         if st["it"] % a.ckpt == 0 or st["it"] == iters:
             checkpoint()
-            print(f"it {st['it']}/{iters}: ES best {es.s['best_fitness']:.4f}, random best {float(rbest['loss']):.4f}, "
-                  f"start {st['start_loss']:.4f}, sigma {es.s['sigma_scale']:.4f} ({time.time() - t0:.1f} s/it)",
-                  file=sys.stderr)
-    logf.close()
+            bp = best.get("parts", (best["loss"], best["loss"], 0.0))     # runs before 11-28 have no parts
+            print(f"it {st['it']}/{iters}: ES best {es.s['best_fitness']:.4f} (prompt {bp[1]:.4f}, softmax {bp[2]:.3f}), "
+                  f"random best {float(rbest['loss']):.4f}, start {st['start_loss']:.4f}, sigma {es.s['sigma_scale']:.4f} "
+                  f"({time.time() - t0:.1f} s/it)", file=sys.stderr)
 
 
 # ---------- eval (ours) ----------
@@ -459,17 +509,22 @@ def eval_(a) -> None:
     films.mkdir(exist_ok=True)
     for (name, g), f in zip(worlds.items(), F):
         tiles = [view(x, s["crop"]) for x in f]
-        r = {"bodies": [QD.n_bodies(x) for x in f], "sample_steps": [(i + 1) * (s["steps"] // s["K"]) for i in range(len(f))]}
+        r = {"bodies": [QD.n_bodies(x) for x in f], "outlines": [outlines(x, s["R"]) for x in f],
+             "sample_steps": [(i + 1) * (s["steps"] // s["K"]) for i in range(len(f))]}
         for m in models:
             S = tgt[m] @ emb(m, tiles[:s["K"]]).T                  # (target k, world frame j)
             diag = float(np.diag(S).mean())
             r[m] = {"match": round(diag, 4), "order_gain": round(diag - float(S[~np.eye(len(S), dtype=bool)].mean()), 4),
                     "per_frame": [round(float(x), 4) for x in np.diag(S)]}
-        r["clip_loss_replayed"] = round(target_loss(clip(tiles[:s["K"]]), zt), 5)
+        tot, lp, ls = total_loss(clip(tiles[:s["K"]]), zt, s)
+        r["clip_loss_replayed"] = round(tot, 5)                    # the run's objective (prompt + coef x softmax)
+        r["softmax_loss"] = round(softmax_loss(clip(tiles[:s["K"]]), zt, s.get("temp_softmax", 0.01)), 4)
         res[name] = r
         rows.append((f"{name} ({r['clip']['match']:.3f})", tiles[:s["K"]]))
         rows.append((f"  ...after the clip", tiles[s["K"]:]))
     stored = {"ES best": float(np.load(out / "best.npz")["loss"]), "start": st.get("start_loss")}
+    if s["random"]:
+        stored["random best"] = float(np.load(out / "random_best.npz")["loss"])
     strip(rows, out / "persist.png")
     for name, (r, w) in zip(worlds, pairs):                        # films: every steps/90 steps, to upto
         G = rollout([r], w[None], upto, min(90 * a.persist, upto), s["size"])[0]
@@ -480,20 +535,187 @@ def eval_(a) -> None:
     (out / "eval.json").write_text(json.dumps(ev, indent=1))
     L = [f"# ASAL target search: {st['args']['target']} (eval)", "",
          f"{st['it']} iterations, {st['sims']:,} simulations, start world {st['center_id']}, {s['K']} keyframes "
-         f"(GIF frames {kidx}), {s['steps']} steps. fm = {fm}" + (" (FAKE: placeholders only)" if fm == "fake" else ""), "",
+         f"(GIF frames {kidx}), {s['steps']} steps, objective = CLIP prompt loss + {s.get('coef_softmax', 0)} x softmax "
+         f"loss. fm = {fm}" + (" (FAKE: placeholders only)" if fm == "fake" else ""), "",
          "Match = mean similarity of world frame k to keyframe k (CLIP is the objective; DINOv2 and pixels are held out).",
          "Order gain = match minus the mean similarity to the other keyframes (> 0: frame k looks most like keyframe k).",
+         "Softmax loss = ASAL's (temperature 0.01), reported for every run, optimised or not; 0 = every frame matches "
+         "its own keyframe far better than any other, higher is worse.",
          f"Ceiling = a keyframe vs the GIF frame next to it: CLIP {ceil['clip']:.3f}, DINOv2 {ceil['dino']:.3f}, "
          f"pixels {ceil['pixels']:.3f}.", "",
-         "| world | CLIP match | CLIP order gain | DINOv2 match | DINOv2 order gain | pixel match | bodies at samples |",
-         "|---|---|---|---|---|---|---|"]
+         "| world | CLIP match | CLIP order gain | softmax loss | DINOv2 match | DINOv2 order gain | pixel match | "
+         "outlines at samples | spots at samples |",
+         "|---|---|---|---|---|---|---|---|---|"]
     for n, r in res.items():
-        L.append(f"| {n} | {r['clip']['match']:.3f} | {r['clip']['order_gain']:+.3f} | {r['dino']['match']:.3f} | "
-                 f"{r['dino']['order_gain']:+.3f} | {r['pixels']['match']:.3f} | {' '.join(map(str, r['bodies']))} |")
-    L += ["", f"Bodies are counted at steps {res['start']['sample_steps']} (the first {s['K']} are the matched frames; the "
-          f"rest run on past the clip: does it keep dividing?).",
-          f"Replay check: ES best loss stored {stored['ES best']:.5f}, replayed {res['ES best']['clip_loss_replayed']:.5f}.",
+        L.append(f"| {n} | {r['clip']['match']:.3f} | {r['clip']['order_gain']:+.3f} | {r['softmax_loss']:.3f} | "
+                 f"{r['dino']['match']:.3f} | {r['dino']['order_gain']:+.3f} | {r['pixels']['match']:.3f} | "
+                 f"{' '.join(map(str, r['outlines']))} | {' '.join(map(str, r['bodies']))} |")
+    L += ["", f"Counted at steps {res['start']['sample_steps']} (the first {s['K']} are the matched frames; the rest run "
+          f"on past the clip). Outlines: bodies separated by empty space (asal_target.outlines). Spots: mace_qd.n_bodies, "
+          f"which also counts bright spots inside one body.",
+          "Replay check (objective): " + ", ".join(f"{k} stored {v:.5f}, replayed {res[k]['clip_loss_replayed']:.5f}"
+                                                  for k, v in stored.items() if v is not None and k in res) + ".",
           "", "Pictures: strip.png (from the run), persist.png, films/*.gif."]
+    (out / "report.md").write_text("\n".join(L) + "\n")
+    print("\n".join(L))
+
+
+# ---------- rendercheck (ours, 11-28): does colour steer CLIP? ----------
+
+STYLES = ("rgb", "grey", "greymatch", "edges", "shuffle")
+
+
+def window(A: np.ndarray, crop: int) -> np.ndarray:
+    """The (C, crop, crop) window view() shows, before colouring: the same centring, line for line."""
+    m = A.sum(0)
+    H, W = m.shape
+    tot = max(float(m.sum()), 1e-12)
+
+    def centre(w, n):
+        th = 2 * np.pi * np.arange(n) / n
+        return int(round((np.angle((w * np.exp(1j * th)).sum() / tot) % (2 * np.pi)) * n / (2 * np.pi))) % n
+
+    cy, cx = centre(m.sum(1), H), centre(m.sum(0), W)
+    A = np.roll(A, (H // 2 - cy, W // 2 - cx), axis=(-2, -1))
+    y0, x0 = H // 2 - crop // 2, W // 2 - crop // 2
+    return A[:, y0:y0 + crop, x0:x0 + crop]
+
+
+def grey_world(win: np.ndarray) -> np.ndarray:
+    """Total mass of the window, scaled by its 99.5th percentile -> (224, 224) float in [0, 1] (nearest, as view)."""
+    m = win.sum(0)
+    g = np.clip(m / max(float(np.percentile(m, 99.5)), 1e-6), 0, 1)
+    return np.asarray(Image.fromarray((g * 255).astype(np.uint8)).resize((TPX, TPX), Image.NEAREST), np.float32) / 255
+
+
+def grey_target(im: np.ndarray) -> np.ndarray:
+    """A GIF frame squashed to 224 (as AsalClip) and converted to luminance -> (224, 224) float in [0, 1]."""
+    im = Image.fromarray(np.asarray(im, np.uint8)).resize((TPX, TPX), Image.BILINEAR).convert("L")
+    return np.asarray(im, np.float32) / 255
+
+
+def match_hist(g: np.ndarray, ref_sorted: np.ndarray) -> np.ndarray:
+    """Remap g's grey levels so their distribution is the reference's (quantile mapping; ties stay tied)."""
+    v, inv, cnt = np.unique(g.ravel(), return_inverse=True, return_counts=True)
+    q = (np.cumsum(cnt) - cnt / 2) / g.size                       # mid-rank quantile of each distinct level
+    out = np.interp(q, (np.arange(ref_sorted.size) + 0.5) / ref_sorted.size, ref_sorted)
+    return out[inv].reshape(g.shape)
+
+
+def edge_map(g: np.ndarray) -> np.ndarray:
+    """Dark outlines on white: blur (2 px), Sobel magnitude, scaled by its 99th percentile, inverted."""
+    from PIL import ImageFilter
+    b = np.asarray(Image.fromarray((np.clip(g, 0, 1) * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(2)),
+                   np.float32) / 255
+    p = np.pad(b, 1, mode="edge")
+    gx = (p[:-2, 2:] + 2 * p[1:-1, 2:] + p[2:, 2:]) - (p[:-2, :-2] + 2 * p[1:-1, :-2] + p[2:, :-2])
+    gy = (p[2:, :-2] + 2 * p[2:, 1:-1] + p[2:, 2:]) - (p[:-2, :-2] + 2 * p[:-2, 1:-1] + p[:-2, 2:])
+    e = np.hypot(gx, gy)
+    return 1 - np.clip(e / max(float(np.percentile(e, 99)), 1e-6), 0, 1)
+
+
+def rgb3(g: np.ndarray) -> np.ndarray:
+    return np.repeat((np.clip(g, 0, 1) * 255).astype(np.uint8)[..., None], 3, -1)
+
+
+def styled_world(win: np.ndarray, style: str, ref_sorted: np.ndarray) -> list:
+    """One world window -> the image(s) CLIP sees in this style (shuffle: the six channel orders, embeddings averaged)."""
+    from itertools import permutations
+    from lenia import render
+    if style in ("rgb", "shuffle"):
+        scale = max(float(np.percentile(win, 99.5)), 1e-6)
+        orders = list(permutations(range(3))) if style == "shuffle" else [(0, 1, 2)]
+        return [np.asarray(Image.fromarray(render.colorize(np.clip(win[list(o)] / scale, 0, 1))).resize((TPX, TPX), Image.NEAREST))
+                for o in orders]
+    g = grey_world(win)
+    if style == "grey":
+        return [rgb3(g)]
+    if style == "greymatch":
+        return [rgb3(match_hist(g, ref_sorted))]
+    if style == "edges":
+        return [rgb3(edge_map(g))]
+    raise ValueError(style)
+
+
+def styled_target(im: np.ndarray, style: str) -> np.ndarray:
+    if style in ("rgb", "shuffle"):
+        return np.asarray(Image.fromarray(np.asarray(im, np.uint8)).resize((TPX, TPX), Image.BILINEAR))
+    g = grey_target(im)
+    return rgb3(edge_map(g)) if style == "edges" else rgb3(g)
+
+
+def rendercheck(a) -> None:
+    """Re-render finished worlds in several styles and score them against the keyframes with the run's CLIP objective.
+    No search. Worlds: start, ES best, random best (if any) and --draws extra random genomes (ASAL's sampler, N(0, 0.1^2),
+    seed --seed). Question: does taking colour out change which worlds CLIP prefers, or only shift every score?"""
+    from lenia import backend
+    run_dir, out = Path(a.run), Path(a.out or Path(a.run) / "rendercheck")
+    out.mkdir(parents=True, exist_ok=True)
+    backend.configure(a.backend)
+    st = json.loads((run_dir / "state.json").read_text())
+    s = st["settings"]
+    fm = a.fm or s["fm"]
+    geno, clip, kf, _ = setup(st, fm)
+    worlds = {"start": np.zeros(geno.n), "ES best": np.load(run_dir / "best.npz")["genome"].astype(np.float64)}
+    if (run_dir / "random_best.npz").exists() and s["random"]:
+        worlds["random best"] = np.load(run_dir / "random_best.npz")["genome"].astype(np.float64)
+    rng = np.random.default_rng(a.seed)
+    for i in range(a.draws):
+        worlds[f"draw {i + 1}"] = rng.normal(0, 0.1, geno.n)
+    names = list(worlds)
+    wins = []
+    for k in range(0, len(names), a.batch):
+        pairs = [geno.express(worlds[n]) for n in names[k:k + a.batch]]
+        F = rollout([r for r, _ in pairs], np.stack([w for _, w in pairs]), s["steps"], s["K"], s["size"])
+        wins += [[window(x, s["crop"]) for x in f] for f in F]
+    ref = np.sort(np.concatenate([grey_target(im).ravel() for im in kf]))   # pooled grey levels of the six keyframes
+    styles = [x for x in a.styles.split(",") if x]
+    res, sheet = {}, []
+    for sty in styles:
+        tk = [styled_target(im, sty) for im in kf]
+        zt = clip(tk)
+        res[sty] = {}
+        sheet.append((f"{sty}: target", tk))
+        for n, w in zip(names, wins):
+            ims = [styled_world(x, sty, ref) for x in w]                  # per frame: 1 image, or 6 for shuffle
+            z = clip([im for group in ims for im in group]).reshape(len(ims), len(ims[0]), -1).mean(1)
+            z = z / np.maximum(np.linalg.norm(z, axis=1, keepdims=True), 1e-9)
+            S = zt @ z.T
+            diag = float(np.diag(S).mean())
+            res[sty][n] = {"match": round(diag, 4),
+                           "order_gain": round(diag - float(S[~np.eye(len(S), dtype=bool)].mean()), 4),
+                           "softmax_loss": round(softmax_loss(z, zt, s.get("temp_softmax", 0.01)), 3),
+                           "per_frame": [round(float(x), 4) for x in np.diag(S)]}
+            if n in ("start", "ES best"):
+                sheet.append((f"{sty}: {n}", [g[0] for g in ims]))
+    strip(sheet, out / "sheet.png", px=96)
+
+    def ranks(v):
+        return np.argsort(np.argsort(-np.asarray(v)))
+
+    base = [res["rgb"][n]["match"] for n in names] if "rgb" in res else None
+    L = [f"# Render check: {run_dir.name} (fm = {fm}{', FAKE: placeholders only' if fm == 'fake' else ''})", "",
+         f"Worlds: {', '.join(names[:3])} and {a.draws} random draws (seed {a.seed}); CLIP against the {s['K']} keyframes, "
+         "each style applied to both sides (shuffle: world embeddings averaged over the 6 channel orders).",
+         "Styles: rgb = the run's render; grey = total mass vs the frames' luminance; greymatch = grey with the world's "
+         "levels remapped to the keyframes' pooled histogram; edges = dark outlines (blur 2 px + Sobel) on both sides.", "",
+         "| style | start match | ES best match | ES gain over start | random draws: median match (min-max) | "
+         "ES best order gain | ES best softmax loss | rank agreement with rgb |", "|---|---|---|---|---|---|---|---|"]
+    for sty in styles:
+        r = res[sty]
+        dr = [r[n]["match"] for n in names if n.startswith("draw")]
+        rho = ""
+        if base is not None and len(names) > 2:
+            ra, rb = ranks(base), ranks([r[n]["match"] for n in names])
+            rho = f"{1 - 6 * float(((ra - rb) ** 2).sum()) / (len(names) * (len(names) ** 2 - 1)):+.2f}"
+        L.append(f"| {sty} | {r['start']['match']:.3f} | {r['ES best']['match']:.3f} | "
+                 f"{r['ES best']['match'] - r['start']['match']:+.3f} | "
+                 + (f"{np.median(dr):.3f} ({min(dr):.3f}-{max(dr):.3f})" if dr else "-")
+                 + f" | {r['ES best']['order_gain']:+.3f} | {r['ES best']['softmax_loss']:.2f} | {rho} |")
+    L += ["", "Rank agreement = Spearman correlation of all worlds' match with their rgb match (1 = same order).",
+          "Reading: if a colour-free style keeps the ES gain and the order, colour was an offset; if the ES gain shrinks "
+          "or the order changes, the run's gain was partly colour.", "", "Pictures: sheet.png (target, start, ES best per style)."]
+    (out / "rendercheck.json").write_text(json.dumps({"worlds": names, "results": res, "fm": fm}, indent=1))
     (out / "report.md").write_text("\n".join(L) + "\n")
     print("\n".join(L))
 
@@ -544,6 +766,9 @@ def main() -> None:
     r.add_argument("--sigma", type=float, default=0.1)
     r.add_argument("--iters", type=int, default=0, help="default 1000; on resume, extends the run")
     r.add_argument("--random", type=int, default=16, help="random genomes per iteration (0 = no control)")
+    r.add_argument("--coef-softmax", type=float, default=0.0,
+                   help="weight of ASAL's softmax loss (0 = the original ASAL objective; their temporal example: 0.1)")
+    r.add_argument("--temp-softmax", type=float, default=0.01)
     r.add_argument("--seed", type=int, default=0)
     r.add_argument("--size", type=int, default=0, help="dry runs only: a smaller world")
     r.add_argument("--batch", type=int, default=0, help="simulations per GPU batch (default: one iteration)")
@@ -555,9 +780,18 @@ def main() -> None:
     e.add_argument("--persist", type=int, default=2, help="run to this many times the clip's length")
     e.add_argument("--fm", default=None, choices=("real", "fake"))
     e.add_argument("--backend", default=None)
+    c = sub.add_parser("rendercheck")
+    c.add_argument("--run", required=True, help="a finished run folder (state.json, best.npz)")
+    c.add_argument("--out", default=None, help="default: <run>/rendercheck")
+    c.add_argument("--styles", default=",".join(STYLES))
+    c.add_argument("--draws", type=int, default=8, help="extra random genomes, for the spread")
+    c.add_argument("--seed", type=int, default=1)
+    c.add_argument("--batch", type=int, default=16)
+    c.add_argument("--fm", default=None, choices=("real", "fake"))
+    c.add_argument("--backend", default=None)
     sub.add_parser("escheck")
     a = ap.parse_args()
-    {"run": run, "eval": eval_, "escheck": escheck}[a.cmd](a)
+    {"run": run, "eval": eval_, "rendercheck": rendercheck, "escheck": escheck}[a.cmd](a)
 
 
 if __name__ == "__main__":
