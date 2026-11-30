@@ -39,6 +39,10 @@ COPIED FROM ASAL (main_opt.py defaults unless said otherwise):
               (temperature 0.01), which their comment calls "not part of the original ASAL": it pays only when frame k
               matches keyframe k better than the other keyframes. Their notebook's temporal example uses 0.1.
   Softmax arm (11-28):  run --out RUNS/asal-target-urchin-sm ... --coef-softmax 0.1 --random 0
+  Greymatch arm (11-30, ours): run --out RUNS/asal-target-urchin-gm ... --render greymatch: the world's total mass in
+      grey, its grey levels remapped to the six keyframes' pooled histogram, against the keyframes in grey, so the
+      search cannot buy score with palette (render check: two-thirds of the rgb run's gain was colour). eval then
+      scores every model in that render; rendercheck --run gives the rgb view for comparison with the baseline.
   Render check (11-28, ours): rendercheck --run RUNS/asal-target-urchin --backend auto   # Colab, ~10 min; no search.
       Re-scores finished worlds with colour removed (grey, grey + histogram matched to the keyframes, edges) and with
       channel order averaged out; dry run: rendercheck --run ~/at-dry/run --fm fake --draws 2
@@ -319,17 +323,29 @@ def setup(st: dict, fm: str):
     geno = Genome(Rule.from_dict(st["center_rule"]), s["size"], s["R"], s["start_seed"], s["clip1"])
     clip = AsalClip(fm)
     kf, _ = keyframes(st["args"]["target"], s["K"])
-    return geno, clip, kf, clip(kf)
+    rw, tf = renderer(s, kf)
+    return geno, clip, kf, clip([tf(im) for im in kf]), rw, tf
 
 
-def evaluate(G: np.ndarray, geno: Genome, clip: AsalClip, zt: np.ndarray, s: dict, batch: int) -> tuple:
+def renderer(s: dict, kf: list) -> tuple:
+    """(world state -> 224-px image, GIF frame -> image) for the run's --render. rgb (ASAL's way, and every run before
+    11-30): view() and the raw frame. grey / greymatch / edges (ours, 11-30, after the render check): the rendercheck
+    styles on both sides; greymatch remaps the world's grey levels to the six keyframes' pooled histogram."""
+    r = s.get("render", "rgb")
+    if r == "rgb":
+        return (lambda A: view(A, s["crop"])), (lambda im: im)
+    ref = np.sort(np.concatenate([grey_target(im).ravel() for im in kf]))
+    return (lambda A: styled_world(window(A, s["crop"]), r, ref)[0]), (lambda im: styled_target(im, r))
+
+
+def evaluate(G: np.ndarray, geno: Genome, clip: AsalClip, zt: np.ndarray, s: dict, batch: int, rw) -> tuple:
     """Genomes (B, n) -> losses (B, 3: total, prompt, softmax), keyframe tiles (B, K, 224, 224, 3)."""
     losses, tiles = [], []
     for k in range(0, len(G), batch):
         pairs = [geno.express(g) for g in G[k:k + batch]]
         F = rollout([r for r, _ in pairs], np.stack([w for _, w in pairs]), s["steps"], s["K"], s["size"])
         for f in F:
-            t = [view(x, s["crop"]) for x in f]
+            t = [rw(x) for x in f]
             losses.append(total_loss(clip(t), zt, s))
             tiles.append(np.stack(t))
     return np.array(losses), np.stack(tiles)
@@ -390,13 +406,13 @@ def run(a) -> None:
         s = {"size": a.size or cs["size"], "R": cs["R"], "start_seed": cs["start_seed"], "steps": a.steps,
              "K": a.keyframes, "crop": a.crop if a.crop else (a.size or cs["size"]) // 2, "pop": a.pop,
              "sigma": a.sigma, "clip1": 1.0, "random": a.random, "seed": a.seed, "fm": a.fm,
-             "coef_softmax": a.coef_softmax, "temp_softmax": a.temp_softmax}
+             "coef_softmax": a.coef_softmax, "temp_softmax": a.temp_softmax, "render": a.render}
         st = {"args": {"target": a.target, "center": a.center, "iters": a.iters or 1000}, "settings": s,
               "center_id": wid, "center_rule": rule.to_dict(), "it": 0, "sims": 0}
     s, iters = st["settings"], st["args"]["iters"]
     if a.fm != s["fm"]:
         sys.exit(f"this run was started with --fm {s['fm']}")
-    geno, clip, kf, zt = setup(st, s["fm"])
+    geno, clip, kf, zt, rw, tf = setup(st, s["fm"])
     _, kidx = keyframes(st["args"]["target"], s["K"])
     es = SepCMAES(s["pop"], geno.n, s["sigma"])
     rng = np.random.default_rng(s["seed"])
@@ -405,7 +421,7 @@ def run(a) -> None:
         rng.bit_generator.state = st["rng"]
         best, rbest = dict(np.load(out / "best.npz")), dict(np.load(out / "random_best.npz"))
     else:
-        l0, t0 = evaluate(np.zeros((1, geno.n)), geno, clip, zt, s, 1)
+        l0, t0 = evaluate(np.zeros((1, geno.n)), geno, clip, zt, s, 1, rw)
         save_npz(out / "start.npz", genome=np.zeros(geno.n), loss=l0[0][0], parts=l0[0], tiles=t0[0])
         best = {"genome": np.zeros(geno.n), "loss": np.float64(np.inf), "parts": l0[0], "tiles": t0[0]}
         rbest = dict(best)
@@ -434,7 +450,7 @@ def run(a) -> None:
         tmp = out / "state.tmp.json"
         tmp.write_text(json.dumps(st, indent=1, default=float))
         tmp.replace(out / "state.json")
-        strip([("target (GIF)", kf), (f"start {st['center_id']}", start0["tiles"]),
+        strip([("target (GIF)", [tf(im) for im in kf]), (f"start {st['center_id']}", start0["tiles"]),
                (f"ES best {float(best['loss']):.3f}", best["tiles"]),
                (f"random best {float(rbest['loss']):.3f}", rbest["tiles"])], out / "strip.png")
 
@@ -442,7 +458,7 @@ def run(a) -> None:
         t0 = time.time()
         X = es.ask(rng)
         Xr = rng.normal(0, 0.1, (s["random"], geno.n)) if s["random"] else np.zeros((0, geno.n))
-        L, T = evaluate(np.concatenate([X, Xr]), geno, clip, zt, s, a.batch or (s["pop"] + s["random"]))
+        L, T = evaluate(np.concatenate([X, Xr]), geno, clip, zt, s, a.batch or (s["pop"] + s["random"]), rw)
         le, lr = L[:s["pop"], 0], L[s["pop"]:, 0]
         es.tell(X, le)
         i = int(np.argmin(le))
@@ -477,7 +493,8 @@ def eval_(a) -> None:
     st = json.loads((out / "state.json").read_text())
     s = st["settings"]
     fm = a.fm or s["fm"]
-    geno, clip, kf, zt = setup(st, fm)
+    geno, clip, kf, zt, rw, tf = setup(st, fm)
+    kf = [tf(im) for im in kf]                     # every model sees what the search saw (--render; rgb: unchanged)
     dino = Embedder("fake" if fm == "fake" else "dinov2_vitb14")
     frames = [np.asarray(f) for f in EC.load_frames(EC.parse_gif(st["args"]["target"]))]
     kidx = st["keyframe_index"]
@@ -496,7 +513,7 @@ def eval_(a) -> None:
     models = ("clip", "dino", "pixels")
     tgt = {m: emb(m, kf) for m in models}
     # ceiling: each keyframe against the GIF frame next to it (how alike two real frames a moment apart are)
-    nb = [frames[i + 1] if i + 1 < len(frames) else frames[i - 1] for i in kidx]
+    nb = [tf(frames[i + 1] if i + 1 < len(frames) else frames[i - 1]) for i in kidx]
     ceil = {m: float(np.mean((emb(m, nb) * tgt[m]).sum(1))) for m in models}
     worlds = {"start": np.zeros(geno.n), "ES best": np.load(out / "best.npz")["genome"].astype(np.float64)}
     if s["random"]:
@@ -508,7 +525,7 @@ def eval_(a) -> None:
     films = out / "films"
     films.mkdir(exist_ok=True)
     for (name, g), f in zip(worlds.items(), F):
-        tiles = [view(x, s["crop"]) for x in f]
+        tiles = [rw(x) for x in f]
         r = {"bodies": [QD.n_bodies(x) for x in f], "outlines": [outlines(x, s["R"]) for x in f],
              "sample_steps": [(i + 1) * (s["steps"] // s["K"]) for i in range(len(f))]}
         for m in models:
@@ -528,7 +545,7 @@ def eval_(a) -> None:
     strip(rows, out / "persist.png")
     for name, (r, w) in zip(worlds, pairs):                        # films: every steps/90 steps, to upto
         G = rollout([r], w[None], upto, min(90 * a.persist, upto), s["size"])[0]
-        ims = [Image.fromarray(view(x, s["crop"])).resize((160, 160), Image.NEAREST) for x in G]
+        ims = [Image.fromarray(rw(x)).resize((160, 160), Image.NEAREST) for x in G]
         ims[0].save(films / f"{name.replace(' ', '_')}.gif", save_all=True, append_images=ims[1:], duration=60, loop=0)
     ev = {"worlds": res, "ceiling_neighbour_frame": ceil, "stored_loss": stored, "keyframe_index": kidx,
           "iterations": st["it"], "simulations": st["sims"], "fm": fm}
@@ -536,7 +553,7 @@ def eval_(a) -> None:
     L = [f"# ASAL target search: {st['args']['target']} (eval)", "",
          f"{st['it']} iterations, {st['sims']:,} simulations, start world {st['center_id']}, {s['K']} keyframes "
          f"(GIF frames {kidx}), {s['steps']} steps, objective = CLIP prompt loss + {s.get('coef_softmax', 0)} x softmax "
-         f"loss. fm = {fm}" + (" (FAKE: placeholders only)" if fm == "fake" else ""), "",
+         f"loss, render {s.get('render', 'rgb')} (every model below sees that render, on both sides). fm = {fm}" + (" (FAKE: placeholders only)" if fm == "fake" else ""), "",
          "Match = mean similarity of world frame k to keyframe k (CLIP is the objective; DINOv2 and pixels are held out).",
          "Order gain = match minus the mean similarity to the other keyframes (> 0: frame k looks most like keyframe k).",
          "Softmax loss = ASAL's (temperature 0.01), reported for every run, optimised or not; 0 = every frame matches "
@@ -655,7 +672,7 @@ def rendercheck(a) -> None:
     st = json.loads((run_dir / "state.json").read_text())
     s = st["settings"]
     fm = a.fm or s["fm"]
-    geno, clip, kf, _ = setup(st, fm)
+    geno, clip, kf = setup(st, fm)[:3]
     worlds = {"start": np.zeros(geno.n), "ES best": np.load(run_dir / "best.npz")["genome"].astype(np.float64)}
     if (run_dir / "random_best.npz").exists() and s["random"]:
         worlds["random best"] = np.load(run_dir / "random_best.npz")["genome"].astype(np.float64)
@@ -769,6 +786,8 @@ def main() -> None:
     r.add_argument("--coef-softmax", type=float, default=0.0,
                    help="weight of ASAL's softmax loss (0 = the original ASAL objective; their temporal example: 0.1)")
     r.add_argument("--temp-softmax", type=float, default=0.01)
+    r.add_argument("--render", default="rgb", choices=("rgb", "grey", "greymatch", "edges"),
+                   help="what CLIP sees, on both sides (rgb = ASAL's channels-as-colour; the others: rendercheck styles)")
     r.add_argument("--seed", type=int, default=0)
     r.add_argument("--size", type=int, default=0, help="dry runs only: a smaller world")
     r.add_argument("--batch", type=int, default=0, help="simulations per GPU batch (default: one iteration)")
