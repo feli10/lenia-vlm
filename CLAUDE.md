@@ -5,7 +5,7 @@ Read README.md first (it maps the live code), then docs/STATUS.md (where the pro
 climber) that no longer describe this project.
 
 ## Working rules (everyone)
-- Two people work here (Felix and Sam). Work on your own branch (e.g. `sam/<topic>`); don't push to `main`.
+- Felix is the only one committing (Sam reads). Commit straight to `main`; no branches.
 - API keys live only in `.env`; never print, log or commit them.
 - Try every new command offline first: each script's docstring has a `--judge fake` dry run. Paid scripts take
   `--max-usd` (below); keep it small.
