@@ -43,6 +43,10 @@ COPIED FROM ASAL (main_opt.py defaults unless said otherwise):
       grey, its grey levels remapped to the six keyframes' pooled histogram, against the keyframes in grey, so the
       search cannot buy score with palette (render check: two-thirds of the rgb run's gain was colour). eval then
       scores every model in that render; rendercheck --run gives the rgb view for comparison with the baseline.
+  MSE arm (12-01, ours, Tim's question: is CLIP the right yardstick for recreating?): run ... --objective mse
+      --render grey on the cleaned target: pixel-wise squared error at 64 px between the world's grey mass and each
+      keyframe, at the keyframe times, fixed position and orientation. The loss Growing NCA uses (Mordvintsev et al.
+      2020: reduce_mean(square(rgba - target)) at the final step); here at 6 times and optimised with Sep-CMA-ES.
   Render check (11-28, ours): rendercheck --run RUNS/asal-target-urchin --backend auto   # Colab, ~10 min; no search.
       Re-scores finished worlds with colour removed (grey, grey + histogram matched to the keyframes, edges) and with
       channel order averaged out; dry run: rendercheck --run ~/at-dry/run --fm fake --draws 2
@@ -280,6 +284,30 @@ def softmax_loss(z: np.ndarray, zt: np.ndarray, temp: float = 0.01) -> float:
     return float((l1.mean() + l2.mean()) / 2)
 
 
+MSE_PX = 64     # --objective mse: both images in grey at 64 px (at 224 px MSE mostly measures grain and exact pixel positions)
+
+
+def grey_px(im: np.ndarray, px: int = MSE_PX) -> np.ndarray:
+    """An RGB view (224 px) -> grey in [0, 1] at px x px (PIL's bilinear resize averages when it shrinks)."""
+    return np.asarray(Image.fromarray(np.asarray(im, np.uint8)).convert("L").resize((px, px), Image.BILINEAR),
+                      np.float32) / 255
+
+
+def mse_loss(ims: list, tg: np.ndarray) -> float:
+    """Pixel-wise squared error, averaged over pixels and the K keyframes (Growing NCA's loss, Mordvintsev et al.
+    2020, applied at each keyframe time): world frame k against keyframe k, fixed position and orientation."""
+    return float(np.mean([np.mean((grey_px(im) - t) ** 2) for im, t in zip(ims, tg)]))
+
+
+def objective(ims: list, s: dict, zt: np.ndarray, clip) -> tuple[float, float, float]:
+    """The run's loss for one world's K views: (total, main part, softmax part). --objective clip (default, every run
+    before 12-01): ASAL's CLIP loss (+ softmax); mse: mse_loss against the keyframes in grey at 64 px."""
+    if s.get("objective", "clip") == "mse":
+        m = mse_loss(ims, zt)
+        return m, m, 0.0
+    return total_loss(clip(ims), zt, s)
+
+
 def total_loss(z: np.ndarray, zt: np.ndarray, s: dict) -> tuple[float, float, float]:
     """main_opt.py: loss = coef_prompt * prompt loss + coef_softmax * softmax loss (coef_prompt = 1, coef_oe = 0).
     Runs started before 11-28 have no coef_softmax in their settings: 0, i.e. the prompt loss alone."""
@@ -324,6 +352,8 @@ def setup(st: dict, fm: str):
     clip = AsalClip(fm)
     kf, _ = keyframes(st["args"]["target"], s["K"])
     rw, tf = renderer(s, kf)
+    if s.get("objective", "clip") == "mse":                       # the keyframes in grey at 64 px
+        return geno, clip, kf, np.stack([grey_px(tf(im)) for im in kf]), rw, tf
     return geno, clip, kf, clip([tf(im) for im in kf]), rw, tf
 
 
@@ -346,7 +376,7 @@ def evaluate(G: np.ndarray, geno: Genome, clip: AsalClip, zt: np.ndarray, s: dic
         F = rollout([r for r, _ in pairs], np.stack([w for _, w in pairs]), s["steps"], s["K"], s["size"])
         for f in F:
             t = [rw(x) for x in f]
-            losses.append(total_loss(clip(t), zt, s))
+            losses.append(objective(t, s, zt, clip))
             tiles.append(np.stack(t))
     return np.array(losses), np.stack(tiles)
 
@@ -406,7 +436,10 @@ def run(a) -> None:
         s = {"size": a.size or cs["size"], "R": cs["R"], "start_seed": cs["start_seed"], "steps": a.steps,
              "K": a.keyframes, "crop": a.crop if a.crop else (a.size or cs["size"]) // 2, "pop": a.pop,
              "sigma": a.sigma, "clip1": 1.0, "random": a.random, "seed": a.seed, "fm": a.fm,
-             "coef_softmax": a.coef_softmax, "temp_softmax": a.temp_softmax, "render": a.render}
+             "coef_softmax": a.coef_softmax, "temp_softmax": a.temp_softmax, "render": a.render,
+             "objective": a.objective}
+        if a.objective == "mse" and a.coef_softmax:
+            sys.exit("--coef-softmax works on CLIP embeddings; use it with --objective clip")
         st = {"args": {"target": a.target, "center": a.center, "iters": a.iters or 1000}, "settings": s,
               "center_id": wid, "center_rule": rule.to_dict(), "it": 0, "sims": 0}
     s, iters = st["settings"], st["args"]["iters"]
@@ -512,6 +545,9 @@ def eval_(a) -> None:
 
     models = ("clip", "dino", "pixels")
     tgt = {m: emb(m, kf) for m in models}
+    kf64 = np.stack([grey_px(x) for x in kf])
+    obj = "pixel MSE at 64 px (Growing NCA's loss)" if s.get("objective", "clip") == "mse" else \
+        f"CLIP prompt loss + {s.get('coef_softmax', 0)} x softmax loss"
     # ceiling: each keyframe against the GIF frame next to it (how alike two real frames a moment apart are)
     nb = [tf(frames[i + 1] if i + 1 < len(frames) else frames[i - 1]) for i in kidx]
     ceil = {m: float(np.mean((emb(m, nb) * tgt[m]).sum(1))) for m in models}
@@ -533,9 +569,9 @@ def eval_(a) -> None:
             diag = float(np.diag(S).mean())
             r[m] = {"match": round(diag, 4), "order_gain": round(diag - float(S[~np.eye(len(S), dtype=bool)].mean()), 4),
                     "per_frame": [round(float(x), 4) for x in np.diag(S)]}
-        tot, lp, ls = total_loss(clip(tiles[:s["K"]]), zt, s)
-        r["clip_loss_replayed"] = round(tot, 5)                    # the run's objective (prompt + coef x softmax)
-        r["softmax_loss"] = round(softmax_loss(clip(tiles[:s["K"]]), zt, s.get("temp_softmax", 0.01)), 4)
+        r["clip_loss_replayed"] = round(objective(tiles[:s["K"]], s, zt, clip)[0], 5)   # the run's own objective
+        r["softmax_loss"] = round(softmax_loss(clip(tiles[:s["K"]]), tgt["clip"], s.get("temp_softmax", 0.01)), 4)
+        r["mse64"] = round(mse_loss(tiles[:s["K"]], kf64), 5)      # pixel MSE at 64 px, reported for every run
         res[name] = r
         rows.append((f"{name} ({r['clip']['match']:.3f})", tiles[:s["K"]]))
         rows.append((f"  ...after the clip", tiles[s["K"]:]))
@@ -552,20 +588,21 @@ def eval_(a) -> None:
     (out / "eval.json").write_text(json.dumps(ev, indent=1))
     L = [f"# ASAL target search: {st['args']['target']} (eval)", "",
          f"{st['it']} iterations, {st['sims']:,} simulations, start world {st['center_id']}, {s['K']} keyframes "
-         f"(GIF frames {kidx}), {s['steps']} steps, objective = CLIP prompt loss + {s.get('coef_softmax', 0)} x softmax "
-         f"loss, render {s.get('render', 'rgb')} (every model below sees that render, on both sides). fm = {fm}" + (" (FAKE: placeholders only)" if fm == "fake" else ""), "",
-         "Match = mean similarity of world frame k to keyframe k (CLIP is the objective; DINOv2 and pixels are held out).",
+         f"(GIF frames {kidx}), {s['steps']} steps, objective = {obj}, "
+         f"render {s.get('render', 'rgb')} (every model below sees that render, on both sides). fm = {fm}" + (" (FAKE: placeholders only)" if fm == "fake" else ""), "",
+         "Match = mean similarity of world frame k to keyframe k. MSE = pixel mean squared error at 64 px against the "
+         "keyframes in grey (lower = closer).",
          "Order gain = match minus the mean similarity to the other keyframes (> 0: frame k looks most like keyframe k).",
          "Softmax loss = ASAL's (temperature 0.01), reported for every run, optimised or not; 0 = every frame matches "
          "its own keyframe far better than any other, higher is worse.",
          f"Ceiling = a keyframe vs the GIF frame next to it: CLIP {ceil['clip']:.3f}, DINOv2 {ceil['dino']:.3f}, "
          f"pixels {ceil['pixels']:.3f}.", "",
          "| world | CLIP match | CLIP order gain | softmax loss | DINOv2 match | DINOv2 order gain | pixel match | "
-         "outlines at samples | spots at samples |",
-         "|---|---|---|---|---|---|---|---|---|"]
+         "MSE (64 px) | outlines at samples | spots at samples |",
+         "|---|---|---|---|---|---|---|---|---|---|"]
     for n, r in res.items():
         L.append(f"| {n} | {r['clip']['match']:.3f} | {r['clip']['order_gain']:+.3f} | {r['softmax_loss']:.3f} | "
-                 f"{r['dino']['match']:.3f} | {r['dino']['order_gain']:+.3f} | {r['pixels']['match']:.3f} | "
+                 f"{r['dino']['match']:.3f} | {r['dino']['order_gain']:+.3f} | {r['pixels']['match']:.3f} | {r['mse64']:.4f} | "
                  f"{' '.join(map(str, r['outlines']))} | {' '.join(map(str, r['bodies']))} |")
     L += ["", f"Counted at steps {res['start']['sample_steps']} (the first {s['K']} are the matched frames; the rest run "
           f"on past the clip). Outlines: bodies separated by empty space (asal_target.outlines). Spots: mace_qd.n_bodies, "
@@ -828,6 +865,8 @@ def main() -> None:
     r.add_argument("--coef-softmax", type=float, default=0.0,
                    help="weight of ASAL's softmax loss (0 = the original ASAL objective; their temporal example: 0.1)")
     r.add_argument("--temp-softmax", type=float, default=0.01)
+    r.add_argument("--objective", default="clip", choices=("clip", "mse"),
+                   help="clip = ASAL's CLIP loss (default); mse = pixel MSE at 64 px against the keyframes (ours, 12-01)")
     r.add_argument("--render", default="rgb", choices=("rgb", "grey", "greymatch", "edges"),
                    help="what CLIP sees, on both sides (rgb = ASAL's channels-as-colour; the others: rendercheck styles)")
     r.add_argument("--seed", type=int, default=0)
