@@ -47,6 +47,10 @@ COPIED FROM ASAL (main_opt.py defaults unless said otherwise):
       --render grey on the cleaned target: pixel-wise squared error at 64 px between the world's grey mass and each
       keyframe, at the keyframe times, fixed position and orientation. The loss Growing NCA uses (Mordvintsev et al.
       2020: reduce_mean(square(rgba - target)) at the final step); here at 6 times and optimised with Sep-CMA-ES.
+  Normalised-MSE arm (12-01, ours): --objective nmse. The plain-MSE run (14h) found the blur shortcut: a dim haze
+      at the target's average brightness plus a small bright core (MSE 0.024, below a uniform fog's 0.027, no
+      division). Standardising both images (minus mean, divided by standard deviation) makes the loss 2 x (1 -
+      pixel correlation): a uniform haze scores 2.0, like an unrelated image, so only structure in the right place helps.
   Render check (11-28, ours): rendercheck --run RUNS/asal-target-urchin --backend auto   # Colab, ~10 min; no search.
       Re-scores finished worlds with colour removed (grey, grey + histogram matched to the keyframes, edges) and with
       channel order averaged out; dry run: rendercheck --run ~/at-dry/run --fm fake --draws 2
@@ -299,11 +303,24 @@ def mse_loss(ims: list, tg: np.ndarray) -> float:
     return float(np.mean([np.mean((grey_px(im) - t) ** 2) for im, t in zip(ims, tg)]))
 
 
+def standardise(g: np.ndarray) -> np.ndarray:
+    """Subtract the image's mean, divide by its standard deviation (a flat image stays 0)."""
+    return (g - g.mean()) / max(float(g.std()), 1e-6)
+
+
+def nmse_loss(ims: list, tg: np.ndarray) -> float:
+    """Normalised MSE (12-01, ours, after the plain-MSE run found the blur shortcut): the squared error between the two
+    images after standardising both, written as 2 x (1 - pixel correlation), the same for any image with contrast. A
+    flat image has no correlation with anything (0), so a uniform haze scores 2.0 like an unrelated image; only
+    structure in the right place scores below. tg: the keyframes already standardised."""
+    return float(np.mean([2 * (1 - np.mean(standardise(grey_px(im)) * t)) for im, t in zip(ims, tg)]))
+
+
 def objective(ims: list, s: dict, zt: np.ndarray, clip) -> tuple[float, float, float]:
     """The run's loss for one world's K views: (total, main part, softmax part). --objective clip (default, every run
-    before 12-01): ASAL's CLIP loss (+ softmax); mse: mse_loss against the keyframes in grey at 64 px."""
-    if s.get("objective", "clip") == "mse":
-        m = mse_loss(ims, zt)
+    before 12-01): ASAL's CLIP loss (+ softmax); mse: mse_loss against the keyframes in grey at 64 px; nmse: nmse_loss."""
+    if s.get("objective", "clip") in ("mse", "nmse"):
+        m = (mse_loss if s["objective"] == "mse" else nmse_loss)(ims, zt)
         return m, m, 0.0
     return total_loss(clip(ims), zt, s)
 
@@ -354,6 +371,8 @@ def setup(st: dict, fm: str):
     rw, tf = renderer(s, kf)
     if s.get("objective", "clip") == "mse":                       # the keyframes in grey at 64 px
         return geno, clip, kf, np.stack([grey_px(tf(im)) for im in kf]), rw, tf
+    if s.get("objective", "clip") == "nmse":                      # ... and standardised
+        return geno, clip, kf, np.stack([standardise(grey_px(tf(im))) for im in kf]), rw, tf
     return geno, clip, kf, clip([tf(im) for im in kf]), rw, tf
 
 
@@ -438,7 +457,7 @@ def run(a) -> None:
              "sigma": a.sigma, "clip1": 1.0, "random": a.random, "seed": a.seed, "fm": a.fm,
              "coef_softmax": a.coef_softmax, "temp_softmax": a.temp_softmax, "render": a.render,
              "objective": a.objective}
-        if a.objective == "mse" and a.coef_softmax:
+        if a.objective != "clip" and a.coef_softmax:
             sys.exit("--coef-softmax works on CLIP embeddings; use it with --objective clip")
         st = {"args": {"target": a.target, "center": a.center, "iters": a.iters or 1000}, "settings": s,
               "center_id": wid, "center_rule": rule.to_dict(), "it": 0, "sims": 0}
@@ -546,8 +565,9 @@ def eval_(a) -> None:
     models = ("clip", "dino", "pixels")
     tgt = {m: emb(m, kf) for m in models}
     kf64 = np.stack([grey_px(x) for x in kf])
-    obj = "pixel MSE at 64 px (Growing NCA's loss)" if s.get("objective", "clip") == "mse" else \
-        f"CLIP prompt loss + {s.get('coef_softmax', 0)} x softmax loss"
+    obj = {"mse": "pixel MSE at 64 px (Growing NCA's loss)",
+           "nmse": "normalised pixel MSE at 64 px (= 2 x (1 - pixel correlation))"}.get(
+        s.get("objective", "clip"), f"CLIP prompt loss + {s.get('coef_softmax', 0)} x softmax loss")
     # ceiling: each keyframe against the GIF frame next to it (how alike two real frames a moment apart are)
     nb = [tf(frames[i + 1] if i + 1 < len(frames) else frames[i - 1]) for i in kidx]
     ceil = {m: float(np.mean((emb(m, nb) * tgt[m]).sum(1))) for m in models}
@@ -572,6 +592,7 @@ def eval_(a) -> None:
         r["clip_loss_replayed"] = round(objective(tiles[:s["K"]], s, zt, clip)[0], 5)   # the run's own objective
         r["softmax_loss"] = round(softmax_loss(clip(tiles[:s["K"]]), tgt["clip"], s.get("temp_softmax", 0.01)), 4)
         r["mse64"] = round(mse_loss(tiles[:s["K"]], kf64), 5)      # pixel MSE at 64 px, reported for every run
+        r["nmse64"] = round(nmse_loss(tiles[:s["K"]], np.stack([standardise(x) for x in kf64])), 4)   # and normalised
         res[name] = r
         rows.append((f"{name} ({r['clip']['match']:.3f})", tiles[:s["K"]]))
         rows.append((f"  ...after the clip", tiles[s["K"]:]))
@@ -591,18 +612,19 @@ def eval_(a) -> None:
          f"(GIF frames {kidx}), {s['steps']} steps, objective = {obj}, "
          f"render {s.get('render', 'rgb')} (every model below sees that render, on both sides). fm = {fm}" + (" (FAKE: placeholders only)" if fm == "fake" else ""), "",
          "Match = mean similarity of world frame k to keyframe k. MSE = pixel mean squared error at 64 px against the "
-         "keyframes in grey (lower = closer).",
+         "keyframes in grey; NMSE = the same after standardising both images (2 x (1 - correlation); a uniform haze "
+         "scores 2.0, as an unrelated image). Lower = closer for both.",
          "Order gain = match minus the mean similarity to the other keyframes (> 0: frame k looks most like keyframe k).",
          "Softmax loss = ASAL's (temperature 0.01), reported for every run, optimised or not; 0 = every frame matches "
          "its own keyframe far better than any other, higher is worse.",
          f"Ceiling = a keyframe vs the GIF frame next to it: CLIP {ceil['clip']:.3f}, DINOv2 {ceil['dino']:.3f}, "
          f"pixels {ceil['pixels']:.3f}.", "",
          "| world | CLIP match | CLIP order gain | softmax loss | DINOv2 match | DINOv2 order gain | pixel match | "
-         "MSE (64 px) | outlines at samples | spots at samples |",
-         "|---|---|---|---|---|---|---|---|---|---|"]
+         "MSE (64 px) | NMSE (64 px) | outlines at samples | spots at samples |",
+         "|---|---|---|---|---|---|---|---|---|---|---|"]
     for n, r in res.items():
         L.append(f"| {n} | {r['clip']['match']:.3f} | {r['clip']['order_gain']:+.3f} | {r['softmax_loss']:.3f} | "
-                 f"{r['dino']['match']:.3f} | {r['dino']['order_gain']:+.3f} | {r['pixels']['match']:.3f} | {r['mse64']:.4f} | "
+                 f"{r['dino']['match']:.3f} | {r['dino']['order_gain']:+.3f} | {r['pixels']['match']:.3f} | {r['mse64']:.4f} | {r['nmse64']:.3f} | "
                  f"{' '.join(map(str, r['outlines']))} | {' '.join(map(str, r['bodies']))} |")
     L += ["", f"Counted at steps {res['start']['sample_steps']} (the first {s['K']} are the matched frames; the rest run "
           f"on past the clip). Outlines: bodies separated by empty space (asal_target.outlines). Spots: mace_qd.n_bodies, "
@@ -865,8 +887,9 @@ def main() -> None:
     r.add_argument("--coef-softmax", type=float, default=0.0,
                    help="weight of ASAL's softmax loss (0 = the original ASAL objective; their temporal example: 0.1)")
     r.add_argument("--temp-softmax", type=float, default=0.01)
-    r.add_argument("--objective", default="clip", choices=("clip", "mse"),
-                   help="clip = ASAL's CLIP loss (default); mse = pixel MSE at 64 px against the keyframes (ours, 12-01)")
+    r.add_argument("--objective", default="clip", choices=("clip", "mse", "nmse"),
+                   help="clip = ASAL's CLIP loss (default); mse = pixel MSE at 64 px against the keyframes (ours, 12-01); "
+                        "nmse = the same with both images standardised (2 x (1 - pixel correlation))")
     r.add_argument("--render", default="rgb", choices=("rgb", "grey", "greymatch", "edges"),
                    help="what CLIP sees, on both sides (rgb = ASAL's channels-as-colour; the others: rendercheck styles)")
     r.add_argument("--seed", type=int, default=0)
