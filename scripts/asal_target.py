@@ -737,6 +737,48 @@ def rendercheck(a) -> None:
     print("\n".join(L))
 
 
+# ---------- film (ours, 11-30): one world, grown once, in grey and in colour ----------
+
+def film(a) -> None:
+    """Grow one of a run's worlds on this backend and save it as films, all from the same trajectory: grey (total
+    mass, the grey render), colour (channels as RGB, ASAL's render) and the two side by side with the step. Use the
+    backend the run used (a CPU regrowth of a GPU run drifts after ~1,000 steps: checked 11-30)."""
+    from PIL import ImageDraw
+    from lenia import backend
+    out = Path(a.out)
+    backend.configure(a.backend)
+    st = json.loads((out / "state.json").read_text())
+    s = st["settings"]
+    from lenia.sim import Rule
+    geno = Genome(Rule.from_dict(st["center_rule"]), s["size"], s["R"], s["start_seed"], s["clip1"])
+    src = {"es": "best.npz", "random": "random_best.npz"}
+    g = np.zeros(geno.n) if a.world == "start" else np.load(out / src[a.world])["genome"].astype(np.float64)
+    r, w = geno.express(g)
+    upto = a.persist * s["steps"]
+    G = rollout([r], w[None], upto, upto // a.every, s["size"])[0]
+    keys = {(i + 1) * (s["steps"] // s["K"]) for i in range(s["K"])}
+    grey, colour, side = [], [], []
+    for i, x in enumerate(G):
+        step = (i + 1) * a.every
+        win = window(x, s["crop"])
+        gi = Image.fromarray(styled_world(win, "grey", None)[0]).resize((a.px, a.px), Image.NEAREST)
+        ci = Image.fromarray(view(x, s["crop"])).resize((a.px, a.px), Image.NEAREST)
+        grey.append(gi)
+        colour.append(ci)
+        sb = Image.new("RGB", (2 * a.px + 6, a.px + 24), (20, 20, 20))
+        sb.paste(gi, (0, 24))
+        sb.paste(ci, (a.px + 6, 24))
+        tag = " (matched keyframe)" if step in keys else (" (past the clip)" if step > s["steps"] else "")
+        ImageDraw.Draw(sb).text((6, 6), f"step {step}{tag}", fill=(255, 200, 80) if step in keys else (220, 220, 220))
+        side.append(sb)
+    d = out / "films"
+    d.mkdir(exist_ok=True)
+    name = {"es": "ES_best", "random": "random_best", "start": "start"}[a.world]
+    for tag, ims in (("grey", grey), ("colour", colour), ("grey_colour", side)):
+        ims[0].save(d / f"{name}_{tag}.gif", save_all=True, append_images=ims[1:], duration=a.ms, loop=0)
+    print(f"{d}: {name}_grey.gif, {name}_colour.gif, {name}_grey_colour.gif ({len(G)} frames, every {a.every} steps to {upto})")
+
+
 # ---------- escheck (ours): the numpy Sep-CMA-ES against evosax 0.1.6 ----------
 
 def escheck(a) -> None:
@@ -808,9 +850,17 @@ def main() -> None:
     c.add_argument("--batch", type=int, default=16)
     c.add_argument("--fm", default=None, choices=("real", "fake"))
     c.add_argument("--backend", default=None)
+    f = sub.add_parser("film")
+    f.add_argument("--out", required=True, help="a run folder")
+    f.add_argument("--world", default="es", choices=("es", "random", "start"))
+    f.add_argument("--persist", type=int, default=2, help="run to this many times the clip's length")
+    f.add_argument("--every", type=int, default=15, help="steps between frames")
+    f.add_argument("--px", type=int, default=224)
+    f.add_argument("--ms", type=int, default=50, help="milliseconds per frame")
+    f.add_argument("--backend", default=None)
     sub.add_parser("escheck")
     a = ap.parse_args()
-    {"run": run, "eval": eval_, "rendercheck": rendercheck, "escheck": escheck}[a.cmd](a)
+    {"run": run, "eval": eval_, "rendercheck": rendercheck, "film": film, "escheck": escheck}[a.cmd](a)
 
 
 if __name__ == "__main__":
