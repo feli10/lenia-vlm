@@ -51,6 +51,13 @@ COPIED FROM ASAL (main_opt.py defaults unless said otherwise):
       at the target's average brightness plus a small bright core (MSE 0.024, below a uniform fog's 0.027, no
       division). Standardising both images (minus mean, divided by standard deviation) makes the loss 2 x (1 -
       pixel correlation): a uniform haze scores 2.0, like an unrelated image, so only structure in the right place helps.
+  Normalised MSE + order arm (12-02, ours): --objective nmse --coef-softmax 1 --temp-softmax 0.1. The NMSE run (14i)
+      found one static cell-shaped mass (NMSE 1.11, no division): nothing in the loss asks the world to change. This
+      adds ASAL's softmax term with pixels in place of CLIP: each frame, grey at 64 px and standardised, is a unit
+      vector (pixel_vectors), so the dot products are pixel correlations and softmax_loss runs unchanged. A static
+      world scores at least log(6)/2 on it whatever it looks like. Temperature 0.1 puts the pixel term on the scale
+      ASAL's 0.01 gives the CLIP term (a perfect copy 0.19 here vs about 0.15 there; a frozen keyframe 2.8-3.1 vs
+      about 3.0); coef 1 because both terms then span about 0 (perfect) to 2-3 (static or unrelated). Both are ours.
   Render check (11-28, ours): rendercheck --run RUNS/asal-target-urchin --backend auto   # Colab, ~10 min; no search.
       Re-scores finished worlds with colour removed (grey, grey + histogram matched to the keyframes, edges) and with
       channel order averaged out; dry run: rendercheck --run ~/at-dry/run --fm fake --draws 2
@@ -316,11 +323,25 @@ def nmse_loss(ims: list, tg: np.ndarray) -> float:
     return float(np.mean([2 * (1 - np.mean(standardise(grey_px(im)) * t)) for im, t in zip(ims, tg)]))
 
 
+PIXEL_TEMP = 0.1   # eval reports the pixel softmax loss at this temperature (see the order arm in the docstring)
+
+
+def pixel_vectors(ims: list) -> np.ndarray:
+    """K views -> (K, 4096) unit vectors: grey at 64 px, standardised, divided by 64 (= sqrt of the pixel count), so
+    the dot product of two is their pixel correlation. A flat image is the zero vector (correlation 0 with anything)."""
+    return np.stack([standardise(grey_px(im)).ravel() / MSE_PX for im in ims])
+
+
 def objective(ims: list, s: dict, zt: np.ndarray, clip) -> tuple[float, float, float]:
     """The run's loss for one world's K views: (total, main part, softmax part). --objective clip (default, every run
-    before 12-01): ASAL's CLIP loss (+ softmax); mse: mse_loss against the keyframes in grey at 64 px; nmse: nmse_loss."""
+    before 12-01): ASAL's CLIP loss (+ softmax); mse: mse_loss against the keyframes in grey at 64 px; nmse: nmse_loss,
+    + coef_softmax x ASAL's softmax loss on pixel vectors when coef_softmax is set (12-02)."""
     if s.get("objective", "clip") in ("mse", "nmse"):
         m = (mse_loss if s["objective"] == "mse" else nmse_loss)(ims, zt)
+        c = s.get("coef_softmax", 0.0)
+        if s["objective"] == "nmse" and c:                         # zt: the standardised keyframes (K, 64, 64)
+            ls = softmax_loss(pixel_vectors(ims), zt.reshape(len(zt), -1) / MSE_PX, s.get("temp_softmax", 0.01))
+            return m + c * ls, m, ls
         return m, m, 0.0
     return total_loss(clip(ims), zt, s)
 
@@ -457,8 +478,8 @@ def run(a) -> None:
              "sigma": a.sigma, "clip1": 1.0, "random": a.random, "seed": a.seed, "fm": a.fm,
              "coef_softmax": a.coef_softmax, "temp_softmax": a.temp_softmax, "render": a.render,
              "objective": a.objective}
-        if a.objective != "clip" and a.coef_softmax:
-            sys.exit("--coef-softmax works on CLIP embeddings; use it with --objective clip")
+        if a.objective == "mse" and a.coef_softmax:
+            sys.exit("--coef-softmax works with --objective clip (CLIP vectors) or nmse (pixel vectors), not mse")
         st = {"args": {"target": a.target, "center": a.center, "iters": a.iters or 1000}, "settings": s,
               "center_id": wid, "center_rule": rule.to_dict(), "it": 0, "sims": 0}
     s, iters = st["settings"], st["args"]["iters"]
@@ -566,7 +587,9 @@ def eval_(a) -> None:
     tgt = {m: emb(m, kf) for m in models}
     kf64 = np.stack([grey_px(x) for x in kf])
     obj = {"mse": "pixel MSE at 64 px (Growing NCA's loss)",
-           "nmse": "normalised pixel MSE at 64 px (= 2 x (1 - pixel correlation))"}.get(
+           "nmse": "normalised pixel MSE at 64 px (= 2 x (1 - pixel correlation))" + (
+               f" + {s.get('coef_softmax', 0)} x pixel softmax loss (temperature {s.get('temp_softmax', 0.01)})"
+               if s.get("coef_softmax") else "")}.get(
         s.get("objective", "clip"), f"CLIP prompt loss + {s.get('coef_softmax', 0)} x softmax loss")
     # ceiling: each keyframe against the GIF frame next to it (how alike two real frames a moment apart are)
     nb = [tf(frames[i + 1] if i + 1 < len(frames) else frames[i - 1]) for i in kidx]
@@ -593,6 +616,8 @@ def eval_(a) -> None:
         r["softmax_loss"] = round(softmax_loss(clip(tiles[:s["K"]]), tgt["clip"], s.get("temp_softmax", 0.01)), 4)
         r["mse64"] = round(mse_loss(tiles[:s["K"]], kf64), 5)      # pixel MSE at 64 px, reported for every run
         r["nmse64"] = round(nmse_loss(tiles[:s["K"]], np.stack([standardise(x) for x in kf64])), 4)   # and normalised
+        r["pixel_softmax"] = round(softmax_loss(pixel_vectors(tiles[:s["K"]]),
+                                                pixel_vectors(kf), PIXEL_TEMP), 4)   # (12-02)
         res[name] = r
         rows.append((f"{name} ({r['clip']['match']:.3f})", tiles[:s["K"]]))
         rows.append((f"  ...after the clip", tiles[s["K"]:]))
@@ -616,15 +641,16 @@ def eval_(a) -> None:
          "scores 2.0, as an unrelated image). Lower = closer for both.",
          "Order gain = match minus the mean similarity to the other keyframes (> 0: frame k looks most like keyframe k).",
          "Softmax loss = ASAL's (temperature 0.01), reported for every run, optimised or not; 0 = every frame matches "
-         "its own keyframe far better than any other, higher is worse.",
+         "its own keyframe far better than any other, higher is worse. Pixel softmax = the same on pixel vectors "
+         f"(grey, 64 px, standardised; temperature {PIXEL_TEMP}): a perfect copy 0.19, any static world at least 0.90.",
          f"Ceiling = a keyframe vs the GIF frame next to it: CLIP {ceil['clip']:.3f}, DINOv2 {ceil['dino']:.3f}, "
          f"pixels {ceil['pixels']:.3f}.", "",
          "| world | CLIP match | CLIP order gain | softmax loss | DINOv2 match | DINOv2 order gain | pixel match | "
-         "MSE (64 px) | NMSE (64 px) | outlines at samples | spots at samples |",
-         "|---|---|---|---|---|---|---|---|---|---|---|"]
+         "MSE (64 px) | NMSE (64 px) | pixel softmax | outlines at samples | spots at samples |",
+         "|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for n, r in res.items():
         L.append(f"| {n} | {r['clip']['match']:.3f} | {r['clip']['order_gain']:+.3f} | {r['softmax_loss']:.3f} | "
-                 f"{r['dino']['match']:.3f} | {r['dino']['order_gain']:+.3f} | {r['pixels']['match']:.3f} | {r['mse64']:.4f} | {r['nmse64']:.3f} | "
+                 f"{r['dino']['match']:.3f} | {r['dino']['order_gain']:+.3f} | {r['pixels']['match']:.3f} | {r['mse64']:.4f} | {r['nmse64']:.3f} | {r['pixel_softmax']:.3f} | "
                  f"{' '.join(map(str, r['outlines']))} | {' '.join(map(str, r['bodies']))} |")
     L += ["", f"Counted at steps {res['start']['sample_steps']} (the first {s['K']} are the matched frames; the rest run "
           f"on past the clip). Outlines: bodies separated by empty space (asal_target.outlines). Spots: mace_qd.n_bodies, "
@@ -885,7 +911,8 @@ def main() -> None:
     r.add_argument("--iters", type=int, default=0, help="default 1000; on resume, extends the run")
     r.add_argument("--random", type=int, default=16, help="random genomes per iteration (0 = no control)")
     r.add_argument("--coef-softmax", type=float, default=0.0,
-                   help="weight of ASAL's softmax loss (0 = the original ASAL objective; their temporal example: 0.1)")
+                   help="weight of ASAL's softmax loss (0 = the original ASAL objective; their temporal example: 0.1). With "
+                        "--objective nmse it runs on pixel vectors (ours, 12-02)")
     r.add_argument("--temp-softmax", type=float, default=0.01)
     r.add_argument("--objective", default="clip", choices=("clip", "mse", "nmse"),
                    help="clip = ASAL's CLIP loss (default); mse = pixel MSE at 64 px against the keyframes (ours, 12-01); "
