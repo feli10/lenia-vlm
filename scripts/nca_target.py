@@ -1,0 +1,542 @@
+"""ASAL's NCA baseline for the GIF-mimicry project (12-03; spec: project doc "NCA baseline - spec", agreed with Felix):
+train a neural cellular automaton (NCA) by backpropagation through time (BPTT) so that, started from the urchin
+clip's first frame, its shown channel passes through the clip's keyframes (2 -> 4 cells).
+
+In three sentences: ASAL's only result with a target that changes over time ("one cell" -> "two cells", Kumar et al.
+2024, Sec 4.1.2, Fig 4) trained an NCA by gradient descent instead of evolving a rule. This script trains ASAL's NCA
+network with their recipe on the GIF's keyframes, with pixel MSE (Growing NCA's loss) or CLIP (ASAL's) as the loss.
+It reports the same measures as `asal_target.py eval`, so the NCA sits in the same table as the MaCE-Lenia runs.
+
+  python scripts/nca_target.py train --out RUNS/nca-urchin-mse --target "urchin_lc=RUNS/targets/urchin_2to4_lc.gif"
+                                                     # Colab GPU; resumes from ckpt.pt; --iters N extends a finished run
+  python scripts/nca_target.py eval  --out RUNS/nca-urchin-mse       # Colab GPU, minutes: eval.json, report.md, films
+  Offline dry run (PyTorch, CPU is fine, no downloads, about a minute):
+      train --out ~/nca-dry --target "urchin_lc=RUNS/targets/urchin_2to4_lc.gif" --iters 40 --ckpt 20 --log 10
+            --pool 16 --objective clip --fm fake --device cpu
+      eval --out ~/nca-dry --fm fake --device cpu
+
+COPIED FROM ASAL (github.com/SakanaAI/asal substrates/nca.py, read 12-03; paper Appendix A and B.1):
+  network     pad the state by 1 with wrap-around on every axis (jnp.pad(x, pad_width=1, mode='wrap')): the grid is a
+              torus and, as a side effect of their unbatched pad, the channel axis wraps too (the 3x3 convolution sees
+              channels [C-1, 0, ..., C-1, 0]; copied, so C + 2 inputs); learned 3x3 convolution to 4 channels (in place
+              of Growing NCA's fixed Sobel filters, paper App. A), no activation; 1x1 to 16, ReLU; 1x1 to C. Flax's
+              default init: LeCun normal (truncated) kernels, zero biases; the last layer is not zero-initialised.
+  update      state = clip(state + 0.01 * network(state), 0, 1); every cell updates every step (p_drop 0); no alive mask.
+  recipe      Adam, learning rate 3e-4, truncated BPTT over 16-step windows, a pool of 256 states, batch 8, gradient
+              clip 1 (read as global-norm clipping, optax's usual), up to 1M iterations (App. B.1). The paper's NCA runs
+              256 steps from a random circle; their code's init_state is uniform noise (not used here, see START).
+  loss        --objective clip: ASAL's Eq 2 (minus the inner product of unit CLIP vectors), with the keyframes' CLIP
+              image embeddings in place of text prompts; CLIP is openai/clip-vit-base-patch32 as in asal_target.py.
+FROM GROWING NCA (Mordvintsev et al. 2020): --objective mse, reduce_mean(square(x - target)) on the shown channel; the
+  pool idea (ASAL follows it); --reset-one (off by default): one of every batch restarts from the start each iteration.
+OURS (not stated by ASAL, or changed):
+  channels    --channels 16 (their code's default), channel 0 shown as brightness. Their render accepts only 1 or 3
+              channels, so their runnable NCAs have no hidden channels; hidden channels give the rule memory and a
+              clock. --channels 1 is the hidden-free check.
+  START       the GIF's first keyframe in channel 0 (grey, 64 px), hidden channels 0. Convolutions on a torus are
+              shift-equivariant, so from noise the network cannot know where the frame's centre is and a fixed-position
+              pixel loss is pulled to the spatial average (fog); the first frame fixes where the cells are.
+  time        --steps 240, --keyframes 6: keyframe 0 is the start, keyframes 1-5 are matched at t = 48, 96, ..., 240.
+              Pool entries carry their age t; windows start at multiples of 16, so a keyframe always falls on a
+              window's end, and the loss is taken only there (ASAL does not say how its temporal targets work under
+              truncation). Entries that reach t = 240 restart from the start. --bptt full: no pool, one rollout of all
+              240 steps per iteration, loss at all five keyframes (the start is fixed, so a batch would be 8 copies).
+  grid        --size 64 (ASAL's grid_size default), the whole cleaned clip squashed to 64 px.
+  eval        the measures of asal_target.py eval on 224-px renders (channel 0, nearest upscale, as MaCE's grey render),
+              plus: the untrained network, the start held still (the bar any change must beat, since frame 0 is matched
+              for free), and generalisation starts (frame 0 rotated 90 deg, flipped, and a later GIF frame) scored against
+              the keyframes transformed the same way. A shifted start would prove nothing: shifts are exact on a torus.
+              Outlines and spots use R = 10 and 6 cells: MaCE's R 13 and 9 cells rescaled to 64-px grid cells
+              (80-px window at 224 vs 64 px at 224); the keyframes' own counts are reported as the check.
+
+Outputs in --out: state.json (settings, progress), ckpt.pt (network, optimiser, pool, random state; for resuming),
+init.pt (the untrained network), best.pt (the network with the lowest full-rollout loss so far), log.csv, strip.png
+(targets / untrained / best, at the keyframe times), and from `eval`: eval.json, report.md, persist.png, films/*.gif
+(target left, NCA right).
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import math
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from PIL import Image
+from torch import nn
+
+import asal_target as AT
+
+TPX = AT.TPX
+DT = 0.01          # ASAL: self.dt = 0.01, hard-coded
+PERC, HID = 4, 16  # ASAL: 3x3 conv to 4 features, 1x1 to 16
+NCA_R, NCA_SPOT = 10, 6
+FILM_EVERY = 4
+
+
+# ---------- the network (ASAL's NCANetwork + step_state) ----------
+
+def lecun_(w: torch.Tensor) -> None:
+    """Flax's default kernel init, lecun_normal: truncated normal at +-2 sd, variance 1 / fan_in after truncation."""
+    fan_in = w.shape[1] * w.shape[2] * w.shape[3]
+    sd = math.sqrt(1.0 / fan_in) / 0.87962566103423978
+    with torch.no_grad():
+        nn.init.trunc_normal_(w, 0.0, sd, -2 * sd, 2 * sd)
+
+
+def asal_pad(x: torch.Tensor) -> torch.Tensor:
+    """(B, C, H, W) -> (B, C + 2, H + 2, W + 2): jnp.pad(state_hwc, 1, mode='wrap') for each world in the batch."""
+    x = torch.cat([x[:, -1:], x, x[:, :1]], 1)
+    return F.pad(x, (1, 1, 1, 1), mode="circular")
+
+
+class NCA(nn.Module):
+    def __init__(self, ch: int):
+        super().__init__()
+        self.ch = ch
+        self.perceive = nn.Conv2d(ch + 2, PERC, 3)
+        self.fc1 = nn.Conv2d(PERC, HID, 1)
+        self.fc2 = nn.Conv2d(HID, ch, 1)
+        for m in (self.perceive, self.fc1, self.fc2):
+            lecun_(m.weight)
+            nn.init.zeros_(m.bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """One step: (B, C, H, W) -> (B, C, H, W)."""
+        d = self.fc2(F.relu(self.fc1(self.perceive(asal_pad(x)))))
+        return (x + DT * d).clamp(0, 1)
+
+
+# ---------- targets and objectives ----------
+
+def pick_device(name: str) -> str:
+    if name != "auto":
+        return name
+    if torch.cuda.is_available():
+        return "cuda"
+    if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
+
+
+def load_targets(target: str, K: int, size: int) -> tuple[list, np.ndarray, list]:
+    """-> (the K keyframes as 224-px grey RGB, as the MaCE grey runs see them; the same in grey at size px; GIF indices)."""
+    kf, idx = AT.keyframes(target, K)
+    shown = [AT.styled_target(im, "grey") for im in kf]
+    return shown, np.stack([AT.grey_px(im, size) for im in shown]), idx
+
+
+def start_state(g0: np.ndarray, ch: int) -> torch.Tensor:
+    x = torch.zeros(ch, *g0.shape)
+    x[0] = torch.from_numpy(np.asarray(g0, np.float32))
+    return x
+
+
+def show(g: np.ndarray) -> np.ndarray:
+    """The shown channel (H, W) in [0, 1] -> a 224-px grey RGB picture (nearest, as MaCE's grey render)."""
+    im = Image.fromarray((np.clip(g, 0, 1) * 255).astype(np.uint8)).resize((TPX, TPX), Image.NEAREST)
+    return np.asarray(im.convert("RGB"))
+
+
+class PixelLoss:
+    """Growing NCA's loss on the shown channel: mean squared error against keyframe k, per world."""
+
+    def __init__(self, tg: torch.Tensor):
+        self.tg = tg
+
+    def __call__(self, g: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
+        return ((g - self.tg[k]) ** 2).mean((1, 2))
+
+
+class ClipLoss:
+    """ASAL's Eq 2 per world: -<z(world frame), z(keyframe k)>, unit CLIP image vectors, gradients through CLIP's image
+    tower (frozen). The world is rendered as in eval: channel 0 in grey, nearest-upscaled to 224. fm='fake': the fixed
+    random projection of 8x8 thumbnails that asal_target.AsalClip('fake') uses (dry runs only)."""
+
+    def __init__(self, fm: str, shown: list, dev: str):
+        self.fake, self.dev = fm == "fake", dev
+        if self.fake:
+            self.P = torch.from_numpy(np.random.default_rng(0).normal(size=(192, 64)).astype(np.float32)).to(dev)
+            zt = AT.AsalClip("fake")(shown)
+        else:
+            from transformers import CLIPImageProcessor, CLIPModel
+            self.m = CLIPModel.from_pretrained(AT.CLIP_MODEL).to(dev).eval().requires_grad_(False)
+            pr = CLIPImageProcessor.from_pretrained(AT.CLIP_MODEL)
+            self.mean = torch.tensor(pr.image_mean).view(1, 3, 1, 1).to(dev)
+            self.std = torch.tensor(pr.image_std).view(1, 3, 1, 1).to(dev)
+            with torch.no_grad():
+                x = torch.from_numpy(np.stack(shown).astype(np.float32) / 255).permute(0, 3, 1, 2).to(dev)
+                zt = self._tower(x).cpu().numpy()
+        self.zt = torch.from_numpy(np.asarray(zt, np.float32)).to(dev)
+
+    def _tower(self, x: torch.Tensor) -> torch.Tensor:
+        po = self.m.vision_model(pixel_values=(x - self.mean) / self.std).pooler_output
+        return F.normalize(self.m.visual_projection(po).float(), dim=1)
+
+    def embed(self, g: torch.Tensor) -> torch.Tensor:
+        x = F.interpolate(g[:, None].repeat(1, 3, 1, 1), size=(TPX, TPX), mode="nearest")
+        if self.fake:
+            v = F.adaptive_avg_pool2d(x, 8).permute(0, 2, 3, 1).reshape(len(g), 192) @ self.P
+            return F.normalize(v, dim=1)
+        return self._tower(x)
+
+    def __call__(self, g: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
+        return -(self.embed(g) * self.zt[k]).sum(1)
+
+
+def make_objective(s: dict, shown: list, tg: torch.Tensor, dev: str, fm: str):
+    return PixelLoss(tg) if s["objective"] == "mse" else ClipLoss(fm, shown, dev)
+
+
+@torch.no_grad()
+def rollout_loss(net: NCA, x0: torch.Tensor, obj, s: dict) -> list:
+    """The objective of one full rollout from the start, at keyframes 1..K-1 (the quantity training is after)."""
+    gap, x, ls = s["steps"] // (s["K"] - 1), x0[None], []
+    for t in range(1, s["steps"] + 1):
+        x = net(x)
+        if t % gap == 0:
+            ls.append(float(obj(x[:, 0], torch.tensor([t // gap], device=x.device))[0]))
+    return ls
+
+
+@torch.no_grad()
+def frames(net, x0: torch.Tensor, upto: int, keep) -> dict:
+    """{t: shown channel (H, W) numpy} for t = 0 and every t <= upto with keep(t); net None: the start held still."""
+    x, out = x0[None], {0: x0[0].cpu().numpy()}
+    for t in range(1, upto + 1):
+        if net is not None:
+            x = net(x)
+        if keep(t):
+            out[t] = x[0, 0].cpu().numpy()
+    return out
+
+
+def tsave(obj, path: Path) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    torch.save(obj, tmp)
+    tmp.replace(path)
+
+
+# ---------- train ----------
+
+def train(a) -> None:
+    out = Path(a.out).expanduser()
+    out.mkdir(parents=True, exist_ok=True)
+    sp = out / "state.json"
+    if sp.exists():
+        st = json.loads(sp.read_text())
+        s = st["settings"]
+        print(f"resuming {out} at iteration {st['it']} (stored settings win; only --iters, --ckpt, --log apply)")
+    else:
+        s = {k: getattr(a, k) for k in ("target", "K", "steps", "size", "channels", "objective", "fm", "lr", "pool",
+                                        "batch", "window", "clip_grad", "bptt", "reset_one", "seed")}
+        s["fm"] = a.fm or "clip"
+        st = {"settings": s, "it": 0, "best": None, "created": time.strftime("%Y-%m-%d %H:%M")}
+    K, T, W = s["K"], s["steps"], s["window"]
+    gap = T // (K - 1)
+    if T % (K - 1) or (s["bptt"] == "truncated" and gap % W):
+        sys.exit(f"--steps {T} must split into {K - 1} equal gaps that are multiples of --window {W}")
+    dev = pick_device(a.device)
+    torch.backends.cudnn.deterministic, torch.backends.cudnn.benchmark = True, False
+    shown, tg, idx = load_targets(s["target"], K, s["size"])
+    st["keyframe_index"] = idx
+    torch.manual_seed(s["seed"])
+    net = NCA(s["channels"]).to(dev)
+    opt = torch.optim.Adam(net.parameters(), lr=s["lr"])
+    x0 = start_state(tg[0], s["channels"]).to(dev)
+    obj = make_objective(s, shown, torch.from_numpy(tg).to(dev), dev, a.fm or s["fm"])
+    gen = torch.Generator().manual_seed(s["seed"])
+    ck = out / "ckpt.pt"
+    if ck.exists():
+        c = torch.load(ck, map_location=dev, weights_only=False)
+        net.load_state_dict(c["net"])
+        opt.load_state_dict(c["opt"])
+        pool_x, pool_t = c["pool_x"].to(dev), c["pool_t"]
+        gen.set_state(c["gen"])
+        it = c["it"]
+        trim_log(out, it)                                      # drop rows logged after the checkpoint
+    else:
+        (out / "log.csv").unlink(missing_ok=True)              # a run that died before its first checkpoint restarts
+        tsave({"net": net.state_dict()}, out / "init.pt")
+        pool_x = x0[None].repeat(s["pool"], 1, 1, 1) if s["bptt"] == "truncated" else None
+        pool_t = torch.zeros(s["pool"], dtype=torch.long)
+        it = 0
+        ls = rollout_loss(net, x0, obj, s)
+        st["start_loss"] = float(np.mean(ls))
+        log_row(out, {"it": 0, "rollout_loss": round(st["start_loss"], 6),
+                      **{f"k{i + 1}": round(v, 6) for i, v in enumerate(ls)}})
+        print(f"untrained network: rollout loss {st['start_loss']:.5f}  ({s['objective']}, keyframes 1-{K - 1})")
+    sp.write_text(json.dumps(st, indent=1))
+    print(f"device {dev}; {sum(p.numel() for p in net.parameters())} parameters; {s['objective']}, "
+          f"{s['channels']} channels, {s['size']} px, {T} steps, keyframes at t = {[gap * k for k in range(1, K)]}, "
+          f"bptt {s['bptt']}")
+    block, hits, t0 = [], 0, time.time()
+    while it < a.iters:
+        it += 1
+        if s["bptt"] == "truncated":
+            i = torch.randperm(s["pool"], generator=gen)[:s["batch"]]
+            x, t = pool_x[i.to(dev)], pool_t[i].clone()
+            if s["reset_one"]:
+                x[0], t[0] = x0, 0
+            for _ in range(W):
+                x = net(x)
+            t += W
+            hit = t % gap == 0
+            if hit.any():
+                k = (t[hit] // gap).to(dev)
+                loss = obj(x[hit.to(dev)][:, 0], k).mean()
+                opt.zero_grad()
+                loss.backward()
+                nn.utils.clip_grad_norm_(net.parameters(), s["clip_grad"])
+                opt.step()
+                block.append(float(loss))
+                hits += int(hit.sum())
+            x = x.detach()
+            done = t >= T
+            x[done.to(dev)] = x0
+            t[done] = 0
+            pool_x[i.to(dev)] = x
+            pool_t[i] = t
+        else:                                                   # full BPTT from the start
+            x, terms = x0[None], []
+            for tt in range(1, T + 1):
+                x = net(x)
+                if tt % gap == 0:
+                    terms.append(obj(x[:, 0], torch.tensor([tt // gap], device=dev)).mean())
+            loss = torch.stack(terms).mean()
+            opt.zero_grad()
+            loss.backward()
+            nn.utils.clip_grad_norm_(net.parameters(), s["clip_grad"])
+            opt.step()
+            block.append(float(loss))
+            hits += K - 1
+        if it % a.log == 0 or it == a.iters:
+            row = {"it": it, "train_loss": round(float(np.mean(block)), 6) if block else "", "hits": hits,
+                   "sec_per_it": round((time.time() - t0) / (it % a.log or a.log), 4)}
+            t0, block, hits = time.time(), [], 0
+            if it % a.ckpt == 0 or it == a.iters:
+                ls = rollout_loss(net, x0, obj, s)
+                rl = float(np.mean(ls))
+                row.update({"rollout_loss": round(rl, 6), **{f"k{j + 1}": round(v, 6) for j, v in enumerate(ls)}})
+                if st["best"] is None or rl < st["best"]["loss"]:
+                    st["best"] = {"loss": rl, "it": it, "per_keyframe": ls}
+                    tsave({"net": net.state_dict(), "it": it, "loss": rl}, out / "best.pt")
+                tsave({"net": net.state_dict(), "opt": opt.state_dict(), "pool_x": pool_x, "pool_t": pool_t,
+                       "gen": gen.get_state(), "it": it}, ck)
+                st["it"] = it
+                sp.write_text(json.dumps(st, indent=1))
+                train_strip(out, s, shown, x0, dev)
+            log_row(out, row)
+            print(" ".join(f"{k} {v}" for k, v in row.items() if v != ""), flush=True)
+    print(f"done: {it} iterations; best rollout loss {st['best']['loss']:.5f} at iteration {st['best']['it']}; "
+          f"untrained {st['start_loss']:.5f}")
+
+
+LOG_COLS = ["it", "train_loss", "hits", "sec_per_it", "rollout_loss"] + [f"k{i}" for i in range(1, 32)]
+
+
+def log_row(out: Path, row: dict) -> None:
+    p = out / "log.csv"
+    new = not p.exists()
+    with open(p, "a", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=LOG_COLS, extrasaction="ignore")
+        if new:
+            w.writeheader()
+        w.writerow(row)
+
+
+def trim_log(out: Path, it: int) -> None:
+    p = out / "log.csv"
+    if p.exists():
+        rows = [r for r in csv.DictReader(open(p)) if int(r["it"]) <= it]
+        with open(p, "w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=LOG_COLS, extrasaction="ignore")
+            w.writeheader()
+            w.writerows(rows)
+
+
+def load_net(path: Path, ch: int, dev: str) -> NCA:
+    net = NCA(ch).to(dev)
+    net.load_state_dict(torch.load(path, map_location=dev, weights_only=False)["net"])
+    return net.eval()
+
+
+def train_strip(out: Path, s: dict, shown: list, x0: torch.Tensor, dev: str) -> None:
+    gap = s["steps"] // (s["K"] - 1)
+    rows = [("target (GIF)", shown)]
+    for name, f in (("untrained", "init.pt"), ("best", "best.pt")):
+        if (out / f).exists():
+            fr = frames(load_net(out / f, s["channels"], dev), x0, s["steps"], lambda t: t % gap == 0)
+            rows.append((name, [show(fr[t]) for t in sorted(fr)]))
+    AT.strip(rows, out / "strip.png")
+
+
+# ---------- eval ----------
+
+def eval_(a) -> None:
+    import embedcheck as EC
+    import mace_qd as QD
+    from lenia.embed import Embedder
+    out = Path(a.out).expanduser()
+    st = json.loads((out / "state.json").read_text())
+    s = st["settings"]
+    fm = a.fm or s["fm"]
+    dev = pick_device(a.device)
+    torch.backends.cudnn.deterministic, torch.backends.cudnn.benchmark = True, False
+    K, T = s["K"], s["steps"]
+    gap, upto = T // (K - 1), T * a.persist
+    shown, tg, idx = load_targets(s["target"], K, s["size"])
+    gif = [np.asarray(f) for f in EC.load_frames(EC.parse_gif(s["target"]))]
+    clip = AT.AsalClip(fm)
+    dino = Embedder("fake" if fm == "fake" else "dinov2_vitb14")
+    obj = make_objective(s, shown, torch.from_numpy(tg).to(dev), dev, fm)
+
+    def emb(model, ims):                                       # as asal_target.eval_
+        if model == "clip":
+            return clip(ims)
+        if model == "dino":
+            v = dino([Image.fromarray(np.asarray(im, np.uint8)).resize((TPX, TPX)) for im in ims])
+        else:
+            v = np.stack([np.asarray(Image.fromarray(np.asarray(im, np.uint8)).convert("L").resize((32, 32)),
+                                     np.float32).ravel() for im in ims])
+            v = v - v.mean(1, keepdims=True)
+        return v / np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-9)
+
+    rot = lambda im: np.ascontiguousarray(np.rot90(im, 1, axes=(0, 1)))       # noqa: E731
+    flip = lambda im: np.ascontiguousarray(im[:, ::-1])                      # noqa: E731
+    same = lambda im: im                                                     # noqa: E731
+    alt = a.alt_frame if a.alt_frame is not None else max(1, (idx[1] - idx[0]) // 2) + idx[0]
+    g_alt = AT.grey_px(AT.styled_target(gif[alt], "grey"), s["size"])
+    best = load_net(out / "best.pt", s["channels"], dev)
+    nets = {"best": best, "last": load_net(out / "ckpt.pt", s["channels"], dev),
+            "untrained": load_net(out / "init.pt", s["channels"], dev)}
+    cases = [("best", "best", tg[0], same), ("last", "last", tg[0], same), ("untrained", "untrained", tg[0], same),
+             ("start held still", None, tg[0], same),
+             ("best, start rotated 90", "best", rot(tg[0]), rot), ("best, start flipped", "best", flip(tg[0]), flip),
+             (f"best, start GIF frame {alt}", "best", g_alt, same)]
+    keep = lambda t: t % gap == 0 or t % FILM_EVERY == 0                     # noqa: E731
+    models = ("clip", "dino", "pixels")
+    res, rows = {}, [("target (GIF)", shown)]
+    films = out / "films"
+    films.mkdir(exist_ok=True)
+    tcount = {"outlines": [AT.outlines(g[None], NCA_R) for g in tg],
+              "spots": [QD.n_bodies(g[None], NCA_SPOT) for g in tg]}
+    nb = [AT.styled_target(gif[i + 1] if i + 1 < len(gif) else gif[i - 1], "grey") for i in idx]
+    ceil = {m: float(np.mean((emb(m, nb) * emb(m, shown)).sum(1))) for m in models}
+    for name, nk, g0, tf in cases:
+        fr = frames(nets[nk] if nk else None, start_state(g0, s["channels"]).to(dev), upto, keep)
+        ts = [t for t in sorted(fr) if t % gap == 0]
+        tiles = [show(fr[t]) for t in ts]
+        kf = [tf(im) for im in shown]
+        kf64 = np.stack([AT.grey_px(x) for x in kf])
+        r = {"steps": ts, "outlines": [AT.outlines(fr[t][None], NCA_R) for t in ts],
+             "spots": [QD.n_bodies(fr[t][None], NCA_SPOT) for t in ts]}
+        m6 = tiles[:K]
+        for m in models:
+            S = emb(m, kf) @ emb(m, m6).T
+            d = float(np.diag(S).mean())
+            r[m] = {"match": round(d, 4), "order_gain": round(d - float(S[~np.eye(K, dtype=bool)].mean()), 4),
+                    "per_frame": [round(float(x), 4) for x in np.diag(S)]}
+        r["softmax_loss"] = round(AT.softmax_loss(clip(m6), clip(kf)), 4)
+        r["mse64"] = round(AT.mse_loss(m6, kf64), 5)
+        r["nmse64"] = round(AT.nmse_loss(m6, np.stack([AT.standardise(x) for x in kf64])), 4)
+        r["pixel_softmax"] = round(AT.softmax_loss(AT.pixel_vectors(m6), AT.pixel_vectors(kf), AT.PIXEL_TEMP), 4)
+        if tf is same and nk:                                   # the run's own objective, keyframes 1..K-1
+            r["objective"] = round(float(np.mean(rollout_loss(nets[nk], start_state(g0, s["channels"]).to(dev), obj, s))), 6)
+        res[name] = r
+        rows.append((f"{name[:22]}", m6))
+        rows.append(("  ...after the clip", tiles[K:]))
+        ims = []                                                 # film: the GIF frame for that time | the NCA
+        for t in sorted(t for t in fr if t % FILM_EVERY == 0):
+            gi = idx[0] + (idx[-1] - idx[0]) * min(t, T) / T
+            left = Image.fromarray(tf(AT.styled_target(gif[int(round(gi))], "grey"))).resize((192, 192))
+            right = Image.fromarray(show(fr[t])).resize((192, 192), Image.NEAREST)
+            im = Image.new("RGB", (388, 192), (30, 30, 30))
+            im.paste(left, (0, 0))
+            im.paste(right, (196, 0))
+            ims.append(im)
+        fn = films / (name.replace(" ", "_").replace(",", "") + ".gif")
+        ims[0].save(fn, save_all=True, append_images=ims[1:], duration=60, loop=0)
+    AT.strip(rows, out / "persist.png")
+    stored = st["best"]
+    ev = {"worlds": res, "target_counts": tcount, "ceiling_neighbour_frame": ceil, "stored_best": stored,
+          "keyframe_index": idx, "alt_frame": alt, "iterations": st["it"], "fm": fm, "device": dev}
+    (out / "eval.json").write_text(json.dumps(ev, indent=1))
+    objname = "pixel MSE at 64 px (Growing NCA's loss)" if s["objective"] == "mse" else "CLIP prompt loss (ASAL Eq 2)"
+    L = [f"# NCA target: {s['target']} (eval)", "",
+         f"{st['it']} iterations; {s['channels']} channels, {s['size']} px, {T} steps from the GIF's first keyframe, "
+         f"keyframes (GIF frames {idx}) at t = {[gap * k for k in range(K)]}; objective {objname}; bptt {s['bptt']}; "
+         f"device {dev}; fm = {fm}" + (" (FAKE: placeholders only)" if fm == "fake" else ""), "",
+         "Measures as in asal_target.py eval, on 224-px renders of channel 0 against the keyframes in grey. Frame 0 is "
+         "the start, so it matches for free: compare with 'start held still'. Generalisation rows are scored against "
+         "the keyframes rotated or flipped the same way; the GIF-frame start against the plain keyframes.",
+         f"Objective = the training loss over keyframes 1-{K - 1} of one full rollout. "
+         f"Ceiling (a keyframe vs the next GIF frame): CLIP {ceil['clip']:.3f}, DINOv2 {ceil['dino']:.3f}, "
+         f"pixels {ceil['pixels']:.3f}.", "",
+         "| world | objective | CLIP match | CLIP order gain | softmax loss | DINOv2 match | DINOv2 order gain | "
+         "pixel match | pixel order gain | MSE (64 px) | NMSE (64 px) | pixel softmax | outlines | spots |",
+         "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for n, r in res.items():
+        L.append(f"| {n} | {r.get('objective', '')} | {r['clip']['match']:.3f} | {r['clip']['order_gain']:+.3f} | "
+                 f"{r['softmax_loss']:.3f} | {r['dino']['match']:.3f} | {r['dino']['order_gain']:+.3f} | "
+                 f"{r['pixels']['match']:.3f} | {r['pixels']['order_gain']:+.3f} | {r['mse64']:.4f} | "
+                 f"{r['nmse64']:.3f} | {r['pixel_softmax']:.3f} | {' '.join(map(str, r['outlines']))} | "
+                 f"{' '.join(map(str, r['spots']))} |")
+    L += ["", f"Counted at steps {res['best']['steps']} (the first {K} are the keyframe times; the rest run on past the "
+          f"clip). Keyframes' own counts: outlines {' '.join(map(str, tcount['outlines']))}, spots "
+          f"{' '.join(map(str, tcount['spots']))} (R = {NCA_R}, spots of at least {NCA_SPOT} cells).",
+          f"Replay check: stored best {stored['loss']:.6f} (iteration {stored['it']}), replayed "
+          f"{res['best'].get('objective', float('nan')):.6f}.",
+          "", "Pictures: strip.png (from training), persist.png, films/*.gif (GIF left, NCA right)."]
+    (out / "report.md").write_text("\n".join(L) + "\n")
+    print("\n".join(L))
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    t = sub.add_parser("train")
+    t.add_argument("--out", required=True)
+    t.add_argument("--target", help='"name=path.gif" (embedcheck syntax); required for a new run')
+    t.add_argument("--keyframes", dest="K", type=int, default=6)
+    t.add_argument("--steps", type=int, default=240)
+    t.add_argument("--size", type=int, default=64)
+    t.add_argument("--channels", type=int, default=16)
+    t.add_argument("--objective", choices=("mse", "clip"), default="mse")
+    t.add_argument("--fm", default=None, help="clip (default) or fake (dry runs)")
+    t.add_argument("--iters", type=int, default=50_000)
+    t.add_argument("--lr", type=float, default=3e-4)
+    t.add_argument("--pool", type=int, default=256)
+    t.add_argument("--batch", type=int, default=8)
+    t.add_argument("--window", type=int, default=16)
+    t.add_argument("--clip-grad", type=float, default=1.0)
+    t.add_argument("--bptt", choices=("truncated", "full"), default="truncated")
+    t.add_argument("--reset-one", action="store_true")
+    t.add_argument("--seed", type=int, default=0)
+    t.add_argument("--ckpt", type=int, default=2000, help="full-rollout check + checkpoint every N iterations")
+    t.add_argument("--log", type=int, default=100)
+    t.add_argument("--device", default="auto")
+    e = sub.add_parser("eval")
+    e.add_argument("--out", required=True)
+    e.add_argument("--fm", default=None)
+    e.add_argument("--persist", type=int, default=2, help="run to persist x steps")
+    e.add_argument("--alt-frame", type=int, default=None, help="GIF frame for the generalisation start")
+    e.add_argument("--device", default="auto")
+    a = p.parse_args()
+    if a.cmd == "train":
+        if not (Path(a.out).expanduser() / "state.json").exists() and not a.target:
+            sys.exit("--target is required for a new run")
+        if a.ckpt % a.log:
+            sys.exit("--ckpt must be a multiple of --log")
+        train(a)
+    else:
+        eval_(a)
+
+
+if __name__ == "__main__":
+    main()
