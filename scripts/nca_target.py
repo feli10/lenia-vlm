@@ -49,6 +49,22 @@ OURS (not stated by ASAL, or changed):
               Outlines and spots use R = 10 and 6 cells: MaCE's R 13 and 9 cells rescaled to 64-px grid cells
               (80-px window at 224 vs 64 px at 224); the keyframes' own counts are reported as the check.
 
+ASAL FIGURE 4 REPRODUCTION (12-04, agreed with Felix): does this implementation reproduce ASAL's "one cell" -> "two cells"?
+  python scripts/nca_target.py train --out RUNS/nca-asal-fig4 --objective clip-text --prompts "one cell;two cells" \
+         --start circle --channels 1 --steps 256 --render red        # then eval --out RUNS/nca-asal-fig4
+  Offline dry run: train --out ~/nca-dry-txt --objective clip-text --prompts "one cell;two cells" --start circle
+         --channels 1 --steps 32 --window 8 --iters 20 --ckpt 10 --log 10 --pool 16 --fm fake --device cpu; eval ... --fm fake
+  From ASAL: text prompts as targets (Eq 2, unit CLIP text vectors, the prompt text as given), matched at the ends of
+  equal chunks of the rollout (main_opt / rollout.py's time sampling; the paper: "evenly spaced time intervals"), 256
+  steps and a randomly sized circle at a random location as the start (paper App. A), nca_d1 (their README's NCA: one
+  channel, so --channels 1), and their render: the state in the red channel, green and blue 0 (render_state), nearest
+  upscale. Ours: the circle's radius (uniform 1/8 to 1/4 of the grid), value 1 inside, other channels 0; a new circle for
+  every pool entry and reset; a fixed set of 8 circles (seeded) for the full-rollout check and the eval. ASAL's code for
+  the gradient-trained NCA is not public (their README names only Sep-CMA-ES), so the rest is the recipe above.
+  --objective clip-text --start gif --prompts "two cells;four cells" runs the same text targets from the urchin's first
+  frame. eval for clip-text: per-prompt CLIP similarity (match, order gain), spot and outline counts (the circles are
+  blobs on black, where the counters work), films of three starts.
+
 Outputs in --out: state.json (settings, progress), ckpt.pt (network, optimiser, pool, random state; for resuming),
 init.pt (the untrained network), best.pt (the network with the lowest full-rollout loss so far), log.csv, strip.png
 (targets / untrained / best, at the keyframe times), and from `eval`: eval.json, report.md, persist.png, films/*.gif
@@ -137,10 +153,51 @@ def start_state(g0: np.ndarray, ch: int) -> torch.Tensor:
     return x
 
 
-def show(g: np.ndarray) -> np.ndarray:
-    """The shown channel (H, W) in [0, 1] -> a 224-px grey RGB picture (nearest, as MaCE's grey render)."""
+def show(g: np.ndarray, render: str = "grey") -> np.ndarray:
+    """The shown channel (H, W) in [0, 1] -> a 224-px RGB picture, nearest-upscaled: grey (as MaCE's grey render) or
+    red (ASAL's render_state for one channel: red = state, green = blue = 0)."""
     im = Image.fromarray((np.clip(g, 0, 1) * 255).astype(np.uint8)).resize((TPX, TPX), Image.NEAREST)
-    return np.asarray(im.convert("RGB"))
+    a = np.asarray(im.convert("RGB"))
+    if render == "red":
+        a = a.copy()
+        a[..., 1:] = 0
+    return a
+
+
+def circles(n: int, ch: int, size: int, gen: torch.Generator) -> torch.Tensor:
+    """n starts as in ASAL's paper (App. A): a randomly sized circle at a random location (ours: radius uniform in
+    [size/8, size/4], value 1 in channel 0, distances on the torus)."""
+    yy, xx = torch.meshgrid(torch.arange(size, dtype=torch.float32), torch.arange(size, dtype=torch.float32), indexing="ij")
+    r = size / 8 + torch.rand(n, generator=gen) * size / 8
+    c = torch.rand(n, 2, generator=gen) * size
+    out = torch.zeros(n, ch, size, size)
+    for i in range(n):
+        dy = (yy - c[i, 0]).abs()
+        dx = (xx - c[i, 1]).abs()
+        dy, dx = torch.minimum(dy, size - dy), torch.minimum(dx, size - dx)
+        out[i, 0] = (dy ** 2 + dx ** 2 <= r[i] ** 2).float()
+    return out
+
+
+class Starts:
+    """Where rollouts begin. gif (default): the first keyframe, always the same. circle: a new random circle per draw
+    from its own generator (so the gif path's random numbers are unchanged); evalset() is a fixed set of 8."""
+
+    def __init__(self, s: dict, tg, dev: str):
+        self.kind, self.ch, self.size, self.dev = s.get("start", "gif"), s["channels"], s["size"], dev
+        if self.kind == "gif":
+            self.x0 = start_state(tg[0], self.ch).to(dev)
+        else:
+            self.gen = torch.Generator().manual_seed(s["seed"] + 1)
+            self.fixed = circles(8, self.ch, self.size, torch.Generator().manual_seed(10_000 + s["seed"])).to(dev)
+
+    def draw(self, n: int) -> torch.Tensor:
+        if self.kind == "gif":
+            return self.x0[None].repeat(n, 1, 1, 1)
+        return circles(n, self.ch, self.size, self.gen).to(self.dev)
+
+    def evalset(self) -> torch.Tensor:
+        return self.x0[None] if self.kind == "gif" else self.fixed
 
 
 class PixelLoss:
@@ -158,11 +215,16 @@ class ClipLoss:
     tower (frozen). The world is rendered as in eval: channel 0 in grey, nearest-upscaled to 224. fm='fake': the fixed
     random projection of 8x8 thumbnails that asal_target.AsalClip('fake') uses (dry runs only)."""
 
-    def __init__(self, fm: str, shown: list, dev: str):
-        self.fake, self.dev = fm == "fake", dev
+    def __init__(self, fm: str, shown: list, dev: str, render: str = "grey", prompts: list | None = None):
+        self.fake, self.dev, self.render = fm == "fake", dev, render
         if self.fake:
             self.P = torch.from_numpy(np.random.default_rng(0).normal(size=(192, 64)).astype(np.float32)).to(dev)
-            zt = AT.AsalClip("fake")(shown)
+            if prompts:                                        # a fixed random vector per prompt text
+                import zlib
+                zt = np.stack([np.random.default_rng(zlib.crc32(p.encode())).normal(size=64) for p in prompts])
+                zt = zt / np.linalg.norm(zt, axis=1, keepdims=True)
+            else:
+                zt = AT.AsalClip("fake")(shown)
         else:
             from transformers import CLIPImageProcessor, CLIPModel
             self.m = CLIPModel.from_pretrained(AT.CLIP_MODEL).to(dev).eval().requires_grad_(False)
@@ -170,9 +232,17 @@ class ClipLoss:
             self.mean = torch.tensor(pr.image_mean).view(1, 3, 1, 1).to(dev)
             self.std = torch.tensor(pr.image_std).view(1, 3, 1, 1).to(dev)
             with torch.no_grad():
-                x = torch.from_numpy(np.stack(shown).astype(np.float32) / 255).permute(0, 3, 1, 2).to(dev)
-                zt = self._tower(x).cpu().numpy()
+                if prompts:                                    # ASAL's embed_txt: tokenise with padding, text tower
+                    from transformers import CLIPTokenizer
+                    tk = CLIPTokenizer.from_pretrained(AT.CLIP_MODEL)(prompts, padding=True, return_tensors="pt").to(dev)
+                    po = self.m.text_model(input_ids=tk["input_ids"], attention_mask=tk["attention_mask"]).pooler_output
+                    zt = F.normalize(self.m.text_projection(po).float(), dim=1).cpu().numpy()
+                else:
+                    x = torch.from_numpy(np.stack(shown).astype(np.float32) / 255).permute(0, 3, 1, 2).to(dev)
+                    zt = self._tower(x).cpu().numpy()
         self.zt = torch.from_numpy(np.asarray(zt, np.float32)).to(dev)
+        if prompts:                                            # row k = the target at the k-th matched time
+            self.zt = torch.cat([self.zt[:1] * 0, self.zt])
 
     def _tower(self, x: torch.Tensor) -> torch.Tensor:
         po = self.m.vision_model(pixel_values=(x - self.mean) / self.std).pooler_output
@@ -180,6 +250,8 @@ class ClipLoss:
 
     def embed(self, g: torch.Tensor) -> torch.Tensor:
         x = F.interpolate(g[:, None].repeat(1, 3, 1, 1), size=(TPX, TPX), mode="nearest")
+        if self.render == "red":
+            x = torch.cat([x[:, :1], torch.zeros_like(x[:, 1:])], 1)
         if self.fake:
             v = F.adaptive_avg_pool2d(x, 8).permute(0, 2, 3, 1).reshape(len(g), 192) @ self.P
             return F.normalize(v, dim=1)
@@ -189,18 +261,21 @@ class ClipLoss:
         return -(self.embed(g) * self.zt[k]).sum(1)
 
 
-def make_objective(s: dict, shown: list, tg: torch.Tensor, dev: str, fm: str):
-    return PixelLoss(tg) if s["objective"] == "mse" else ClipLoss(fm, shown, dev)
+def make_objective(s: dict, shown: list, tg, dev: str, fm: str):
+    if s["objective"] == "mse":
+        return PixelLoss(tg)
+    return ClipLoss(fm, shown, dev, s.get("render", "grey"), s["prompts"] if s["objective"] == "clip-text" else None)
 
 
 @torch.no_grad()
 def rollout_loss(net: NCA, x0: torch.Tensor, obj, s: dict) -> list:
-    """The objective of one full rollout from the start, at keyframes 1..K-1 (the quantity training is after)."""
-    gap, x, ls = s["steps"] // (s["K"] - 1), x0[None], []
+    """The objective of full rollouts from the start(s) (C, H, W) or (B, C, H, W), at keyframes 1..K-1, averaged over
+    the starts (the quantity training is after)."""
+    gap, x, ls = s["steps"] // (s["K"] - 1), (x0[None] if x0.dim() == 3 else x0), []
     for t in range(1, s["steps"] + 1):
         x = net(x)
         if t % gap == 0:
-            ls.append(float(obj(x[:, 0], torch.tensor([t // gap], device=x.device))[0]))
+            ls.append(float(obj(x[:, 0], torch.full((len(x),), t // gap, device=x.device)).mean()))
     return ls
 
 
@@ -236,6 +311,10 @@ def train(a) -> None:
         s = {k: getattr(a, k) for k in ("target", "K", "steps", "size", "channels", "objective", "fm", "lr", "pool",
                                         "batch", "window", "clip_grad", "bptt", "reset_one", "seed")}
         s["fm"] = a.fm or "clip"
+        s.update(start=a.start, render=a.render)
+        if a.objective == "clip-text":
+            s["prompts"] = [x.strip() for x in a.prompts.split(";") if x.strip()]
+            s["K"] = len(s["prompts"]) + 1
         st = {"settings": s, "it": 0, "best": None, "created": time.strftime("%Y-%m-%d %H:%M")}
     K, T, W = s["K"], s["steps"], s["window"]
     gap = T // (K - 1)
@@ -243,13 +322,14 @@ def train(a) -> None:
         sys.exit(f"--steps {T} must split into {K - 1} equal gaps that are multiples of --window {W}")
     dev = pick_device(a.device)
     torch.backends.cudnn.deterministic, torch.backends.cudnn.benchmark = True, False
-    shown, tg, idx = load_targets(s["target"], K, s["size"])
+    shown, tg, idx = load_targets(s["target"], K, s["size"]) if s.get("target") else (None, None, None)
     st["keyframe_index"] = idx
     torch.manual_seed(s["seed"])
     net = NCA(s["channels"]).to(dev)
     opt = torch.optim.Adam(net.parameters(), lr=s["lr"])
-    x0 = start_state(tg[0], s["channels"]).to(dev)
-    obj = make_objective(s, shown, torch.from_numpy(tg).to(dev), dev, a.fm or s["fm"])
+    starts = Starts(s, tg, dev)
+    ev = starts.evalset()
+    obj = make_objective(s, shown, None if tg is None else torch.from_numpy(tg).to(dev), dev, a.fm or s["fm"])
     gen = torch.Generator().manual_seed(s["seed"])
     ck = out / "ckpt.pt"
     if ck.exists():
@@ -258,15 +338,17 @@ def train(a) -> None:
         opt.load_state_dict(c["opt"])
         pool_x, pool_t = c["pool_x"].to(dev), c["pool_t"]
         gen.set_state(c["gen"])
+        if "gen_start" in c:
+            starts.gen.set_state(c["gen_start"])
         it = c["it"]
         trim_log(out, it)                                      # drop rows logged after the checkpoint
     else:
         (out / "log.csv").unlink(missing_ok=True)              # a run that died before its first checkpoint restarts
         tsave({"net": net.state_dict()}, out / "init.pt")
-        pool_x = x0[None].repeat(s["pool"], 1, 1, 1) if s["bptt"] == "truncated" else None
+        pool_x = starts.draw(s["pool"]) if s["bptt"] == "truncated" else None
         pool_t = torch.zeros(s["pool"], dtype=torch.long)
         it = 0
-        ls = rollout_loss(net, x0, obj, s)
+        ls = rollout_loss(net, ev, obj, s)
         st["start_loss"] = float(np.mean(ls))
         log_row(out, {"it": 0, "rollout_loss": round(st["start_loss"], 6),
                       **{f"k{i + 1}": round(v, 6) for i, v in enumerate(ls)}})
@@ -282,7 +364,7 @@ def train(a) -> None:
             i = torch.randperm(s["pool"], generator=gen)[:s["batch"]]
             x, t = pool_x[i.to(dev)], pool_t[i].clone()
             if s["reset_one"]:
-                x[0], t[0] = x0, 0
+                x[0], t[0] = starts.draw(1)[0], 0
             for _ in range(W):
                 x = net(x)
             t += W
@@ -298,16 +380,17 @@ def train(a) -> None:
                 hits += int(hit.sum())
             x = x.detach()
             done = t >= T
-            x[done.to(dev)] = x0
+            if done.any():
+                x[done.to(dev)] = starts.draw(int(done.sum()))
             t[done] = 0
             pool_x[i.to(dev)] = x
             pool_t[i] = t
         else:                                                   # full BPTT from the start
-            x, terms = x0[None], []
+            x, terms = starts.draw(1 if starts.kind == "gif" else s["batch"]), []
             for tt in range(1, T + 1):
                 x = net(x)
                 if tt % gap == 0:
-                    terms.append(obj(x[:, 0], torch.tensor([tt // gap], device=dev)).mean())
+                    terms.append(obj(x[:, 0], torch.full((len(x),), tt // gap, device=dev)).mean())
             loss = torch.stack(terms).mean()
             opt.zero_grad()
             loss.backward()
@@ -320,17 +403,18 @@ def train(a) -> None:
                    "sec_per_it": round((time.time() - t0) / (it % a.log or a.log), 4)}
             t0, block, hits = time.time(), [], 0
             if it % a.ckpt == 0 or it == a.iters:
-                ls = rollout_loss(net, x0, obj, s)
+                ls = rollout_loss(net, ev, obj, s)
                 rl = float(np.mean(ls))
                 row.update({"rollout_loss": round(rl, 6), **{f"k{j + 1}": round(v, 6) for j, v in enumerate(ls)}})
                 if st["best"] is None or rl < st["best"]["loss"]:
                     st["best"] = {"loss": rl, "it": it, "per_keyframe": ls}
                     tsave({"net": net.state_dict(), "it": it, "loss": rl}, out / "best.pt")
                 tsave({"net": net.state_dict(), "opt": opt.state_dict(), "pool_x": pool_x, "pool_t": pool_t,
-                       "gen": gen.get_state(), "it": it}, ck)
+                       "gen": gen.get_state(), "it": it,
+                       **({"gen_start": starts.gen.get_state()} if starts.kind != "gif" else {})}, ck)
                 st["it"] = it
                 sp.write_text(json.dumps(st, indent=1))
-                train_strip(out, s, shown, x0, dev)
+                train_strip(out, s, shown, ev[0], dev)
             log_row(out, row)
             print(" ".join(f"{k} {v}" for k, v in row.items() if v != ""), flush=True)
     print(f"done: {it} iterations; best rollout loss {st['best']['loss']:.5f} at iteration {st['best']['it']}; "
@@ -368,17 +452,19 @@ def load_net(path: Path, ch: int, dev: str) -> NCA:
 
 def train_strip(out: Path, s: dict, shown: list, x0: torch.Tensor, dev: str) -> None:
     gap = s["steps"] // (s["K"] - 1)
-    rows = [("target (GIF)", shown)]
+    rows = [("target (GIF)", shown)] if s["objective"] != "clip-text" else []
     for name, f in (("untrained", "init.pt"), ("best", "best.pt")):
         if (out / f).exists():
             fr = frames(load_net(out / f, s["channels"], dev), x0, s["steps"], lambda t: t % gap == 0)
-            rows.append((name, [show(fr[t]) for t in sorted(fr)]))
+            rows.append((name, [show(fr[t], s.get("render", "grey")) for t in sorted(fr)]))
     AT.strip(rows, out / "strip.png")
 
 
 # ---------- eval ----------
 
 def eval_(a) -> None:
+    if json.loads((Path(a.out).expanduser() / "state.json").read_text())["settings"]["objective"] == "clip-text":
+        return eval_text(a)
     import embedcheck as EC
     import mace_qd as QD
     from lenia.embed import Embedder
@@ -497,6 +583,80 @@ def eval_(a) -> None:
     print("\n".join(L))
 
 
+def eval_text(a) -> None:
+    """eval for --objective clip-text (12-04): CLIP similarity of each prompt time's frame to every prompt (match =
+    own prompt, order gain = own minus the others), spot and outline counts, films; averaged over the fixed starts."""
+    import mace_qd as QD
+    out = Path(a.out).expanduser()
+    st = json.loads((out / "state.json").read_text())
+    s = st["settings"]
+    fm, dev, rd = a.fm or s["fm"], pick_device(a.device), s.get("render", "grey")
+    torch.backends.cudnn.deterministic, torch.backends.cudnn.benchmark = True, False
+    prompts, K, T = s["prompts"], s["K"], s["steps"]
+    gap, upto, n = T // (K - 1), T * a.persist, K - 1
+    shown, tg, idx = load_targets(s["target"], 2, s["size"]) if s.get("target") else (None, None, None)
+    X = Starts(s, tg, dev).evalset()
+    obj = make_objective(s, shown, None, dev, fm)
+    zt = obj.zt[1:]                                                       # (n prompts, D)
+    nets = {"best": load_net(out / "best.pt", s["channels"], dev), "last": load_net(out / "ckpt.pt", s["channels"], dev),
+            "untrained": load_net(out / "init.pt", s["channels"], dev), "start held still": None}
+    keep = lambda t: t % gap == 0 or t % FILM_EVERY == 0                     # noqa: E731
+    films = out / "films"
+    films.mkdir(exist_ok=True)
+    res, rows = {}, []
+    for name, net in nets.items():
+        Ss, spots, outl, frs = [], [], [], []
+        for i in range(len(X)):
+            fr = frames(net, X[i], upto, keep)
+            frs.append(fr)
+            ts = [t for t in sorted(fr) if t % gap == 0]
+            g = torch.from_numpy(np.stack([fr[gap * k] for k in range(1, n + 1)])).float().to(dev)
+            with torch.no_grad():
+                Ss.append((zt @ obj.embed(g).T).cpu().numpy())                # (prompt j, frame k)
+            spots.append([QD.n_bodies(fr[t][None], NCA_SPOT) for t in ts])
+            outl.append([AT.outlines(fr[t][None], NCA_R) for t in ts])
+        S = np.mean(Ss, 0)
+        d = float(np.diag(S).mean())
+        r = {"match": round(d, 4), "per_prompt": [round(float(x), 4) for x in np.diag(S)], "S": np.round(S, 4).tolist(),
+             "order_gain": round(d - float(S[~np.eye(n, dtype=bool)].mean()), 4) if n > 1 else None,
+             "order_gain_per_start": [round(float(np.diag(x).mean() - x[~np.eye(n, dtype=bool)].mean()), 4)
+                                      for x in Ss] if n > 1 else None,
+             "steps": ts, "spots_mean": np.round(np.mean(spots, 0), 2).tolist(), "spots": spots,
+             "outlines_mean": np.round(np.mean(outl, 0), 2).tolist(), "outlines": outl}
+        if net is not None:
+            r["objective"] = round(float(np.mean(rollout_loss(net, X, obj, s))), 6)
+        res[name] = r
+        rows.append((name[:22], [show(frs[0][t], rd) for t in ts]))
+        ims = []                                                         # film: up to three starts side by side
+        for t in sorted(t for t in frs[0] if t % FILM_EVERY == 0):
+            im = Image.new("RGB", (196 * min(3, len(X)) - 4, 192), (30, 30, 30))
+            for j in range(min(3, len(X))):
+                im.paste(Image.fromarray(show(frs[j][t], rd)).resize((192, 192), Image.NEAREST), (196 * j, 0))
+            ims.append(im)
+        ims[0].save(films / (name.replace(" ", "_") + ".gif"), save_all=True, append_images=ims[1:], duration=60, loop=0)
+    AT.strip(rows, out / "persist.png")
+    (out / "eval.json").write_text(json.dumps({"worlds": res, "prompts": prompts, "stored_best": st["best"],
+                                               "iterations": st["it"], "fm": fm, "device": dev}, indent=1))
+    L = [f"# NCA text target: {' -> '.join(prompts)} (eval)", "",
+         f"{st['it']} iterations; {s['channels']} channels, {s['size']} px, {T} steps from {s.get('start', 'gif')} "
+         f"({len(X)} fixed starts); prompts matched at t = {[gap * k for k in range(1, n + 1)]}; render {rd}; "
+         f"bptt {s['bptt']}; device {dev}; fm = {fm}" + (" (FAKE: placeholders only)" if fm == "fake" else ""), "",
+         "Match = mean CLIP similarity of the frame at prompt k's time to prompt k; order gain = that minus its similarity "
+         "to the other prompts (> 0: each frame is closest to its own prompt). Averaged over the starts. Objective = "
+         "the training loss of full rollouts (minus the match). Spots / outlines: mean over the starts at each step.", "",
+         "| world | objective | match | per prompt | order gain | spots (mean) | outlines (mean) |", "|---|---|---|---|---|---|---|"]
+    for nm, r in res.items():
+        og = "" if r["order_gain"] is None else f"{r['order_gain']:+.4f}"
+        L.append(f"| {nm} | {r.get('objective', '')} | {r['match']:.4f} | {' '.join(f'{x:.3f}' for x in r['per_prompt'])} | "
+                 f"{og} | {' '.join(f'{x:g}' for x in r['spots_mean'])} | {' '.join(f'{x:g}' for x in r['outlines_mean'])} |")
+    L += ["", f"Counted at steps {res['best']['steps']} (prompt times are multiples of {gap}; past {T} runs on). "
+          f"Best: order gain per start {res['best']['order_gain_per_start']}; spots per start {res['best']['spots']}.",
+          f"Replay check: stored best {st['best']['loss']:.6f} (iteration {st['best']['it']}), replayed "
+          f"{res['best']['objective']:.6f}.", "", "Pictures: strip.png, persist.png (first start), films/*.gif (three starts)."]
+    (out / "report.md").write_text("\n".join(L) + "\n")
+    print("\n".join(L))
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -507,7 +667,10 @@ def main() -> None:
     t.add_argument("--steps", type=int, default=240)
     t.add_argument("--size", type=int, default=64)
     t.add_argument("--channels", type=int, default=16)
-    t.add_argument("--objective", choices=("mse", "clip"), default="mse")
+    t.add_argument("--objective", choices=("mse", "clip", "clip-text"), default="mse")
+    t.add_argument("--prompts", default=None, help='clip-text: ";"-separated prompts, matched at the ends of equal chunks')
+    t.add_argument("--start", choices=("gif", "circle"), default="gif")
+    t.add_argument("--render", choices=("grey", "red"), default="grey", help="what CLIP sees: grey, or ASAL's red")
     t.add_argument("--fm", default=None, help="clip (default) or fake (dry runs)")
     t.add_argument("--iters", type=int, default=50_000)
     t.add_argument("--lr", type=float, default=3e-4)
@@ -529,8 +692,11 @@ def main() -> None:
     e.add_argument("--device", default="auto")
     a = p.parse_args()
     if a.cmd == "train":
-        if not (Path(a.out).expanduser() / "state.json").exists() and not a.target:
-            sys.exit("--target is required for a new run")
+        if not (Path(a.out).expanduser() / "state.json").exists():
+            if not a.target and (a.start == "gif" or a.objective != "clip-text"):
+                sys.exit("--target is required for a new run (unless --objective clip-text --start circle)")
+            if a.objective == "clip-text" and not a.prompts:
+                sys.exit("--objective clip-text needs --prompts")
         if a.ckpt % a.log:
             sys.exit("--ckpt must be a multiple of --log")
         train(a)

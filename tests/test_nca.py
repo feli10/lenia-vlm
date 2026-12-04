@@ -57,7 +57,7 @@ def make_gif(path: Path, n: int = 11) -> None:
 def args(out, gif, **kw):
     d = dict(out=str(out), target=f"t={gif}", K=6, steps=20, size=16, channels=4, objective="mse", fm=None, iters=6,
              lr=3e-4, pool=8, batch=4, window=4, clip_grad=1.0, bptt="truncated", reset_one=False, seed=0, ckpt=3,
-             log=3, device="cpu")
+             log=3, device="cpu", start="gif", render="grey", prompts=None)
     d.update(kw)
     return Namespace(**d)
 
@@ -93,3 +93,37 @@ def test_full_bptt_and_clip_fake(tmp_path):
     NT.train(args(tmp_path / "clip", gif, objective="clip", fm="fake", iters=3, ckpt=3, log=3))
     st = json.loads((tmp_path / "clip" / "state.json").read_text())
     assert st["settings"]["fm"] == "fake" and st["it"] == 3
+
+
+def test_circles():
+    g = torch.Generator().manual_seed(0)
+    x = NT.circles(5, 3, 32, g)
+    assert x.shape == (5, 3, 32, 32) and set(x.unique().tolist()) <= {0.0, 1.0}
+    area = x[:, 0].sum((1, 2))
+    assert (area >= 3.14 * 4 ** 2 * 0.8).all() and (area <= 3.14 * 8 ** 2 * 1.2).all()   # radius size/8 .. size/4
+    assert x[:, 1:].abs().sum() == 0
+
+
+def test_clip_text_circle(tmp_path):
+    # ASAL's Figure 4 setup with fake CLIP: text prompts, random-circle starts, one channel, red render
+    out = tmp_path / "txt"
+    a = args(out, "", target=None, objective="clip-text", prompts="one cell;two cells", start="circle", channels=1,
+             render="red", steps=16, window=4, size=16, fm="fake", iters=6, ckpt=3, log=3)
+    NT.train(a)
+    st = json.loads((out / "state.json").read_text())
+    assert st["settings"]["K"] == 3 and st["settings"]["prompts"] == ["one cell", "two cells"] and st["it"] == 6
+    c = torch.load(out / "ckpt.pt", weights_only=False)
+    assert "gen_start" in c and (c["pool_t"].numpy() % 4 == 0).all()
+    NT.train(args(out, "", target=None, iters=9))                            # resume: stored settings win
+    NT.eval_(Namespace(out=str(out), fm="fake", persist=2, alt_frame=None, device="cpu"))
+    ev = json.loads((out / "eval.json").read_text())
+    assert set(ev["worlds"]) == {"best", "last", "untrained", "start held still"}
+    b = ev["worlds"]["best"]
+    assert len(b["spots"]) == 8 and len(b["steps"]) == 5                    # 8 fixed starts; t = 0, 8, 16, 24, 32
+    assert abs(b["objective"] - json.loads((out / "state.json").read_text())["best"]["loss"]) < 1e-5
+    assert (out / "films" / "best.gif").exists()
+
+
+def test_red_render():
+    a = NT.show(np.full((8, 8), 0.5), "red")
+    assert a.shape == (224, 224, 3) and a[..., 0].min() > 0 and a[..., 1:].max() == 0
