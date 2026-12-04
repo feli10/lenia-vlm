@@ -61,6 +61,9 @@ ASAL FIGURE 4 REPRODUCTION (12-04, agreed with Felix): does this implementation 
   upscale. Ours: the circle's radius (uniform 1/8 to 1/4 of the grid), value 1 inside, other channels 0; a new circle for
   every pool entry and reset; a fixed set of 8 circles (seeded) for the full-rollout check and the eval. ASAL's code for
   the gradient-trained NCA is not public (their README names only Sep-CMA-ES), so the rest is the recipe above.
+  Second try (12-04, after the circle run 15e did not reproduce: the circle froze or grew hatching, order gain ~0):
+  --start noise, ASAL's code's init_state (uniform in [0, 1) in every channel), which breaks the circle's symmetry and
+  keeps values off the clip bounds; with --channels 1 (their nca_d1) and --channels 16 (memory).
   --objective clip-text --start gif --prompts "two cells;four cells" runs the same text targets from the urchin's first
   frame. eval for clip-text: per-prompt CLIP similarity (match, order gain), spot and outline counts (the circles are
   blobs on black, where the counters work), films of three starts.
@@ -179,22 +182,28 @@ def circles(n: int, ch: int, size: int, gen: torch.Generator) -> torch.Tensor:
     return out
 
 
+def noise(n: int, ch: int, size: int, gen: torch.Generator) -> torch.Tensor:
+    """n starts as in ASAL's code (substrates/nca.py init_state): uniform in [0, 1) in every cell and channel."""
+    return torch.rand(n, ch, size, size, generator=gen)
+
+
 class Starts:
-    """Where rollouts begin. gif (default): the first keyframe, always the same. circle: a new random circle per draw
-    from its own generator (so the gif path's random numbers are unchanged); evalset() is a fixed set of 8."""
+    """Where rollouts begin. gif (default): the first keyframe, always the same. circle / noise: a new random start per
+    draw from its own generator (so the gif path's random numbers are unchanged); evalset() is a fixed set of 8."""
 
     def __init__(self, s: dict, tg, dev: str):
         self.kind, self.ch, self.size, self.dev = s.get("start", "gif"), s["channels"], s["size"], dev
         if self.kind == "gif":
             self.x0 = start_state(tg[0], self.ch).to(dev)
         else:
+            self.make = circles if self.kind == "circle" else noise
             self.gen = torch.Generator().manual_seed(s["seed"] + 1)
-            self.fixed = circles(8, self.ch, self.size, torch.Generator().manual_seed(10_000 + s["seed"])).to(dev)
+            self.fixed = self.make(8, self.ch, self.size, torch.Generator().manual_seed(10_000 + s["seed"])).to(dev)
 
     def draw(self, n: int) -> torch.Tensor:
         if self.kind == "gif":
             return self.x0[None].repeat(n, 1, 1, 1)
-        return circles(n, self.ch, self.size, self.gen).to(self.dev)
+        return self.make(n, self.ch, self.size, self.gen).to(self.dev)
 
     def evalset(self) -> torch.Tensor:
         return self.x0[None] if self.kind == "gif" else self.fixed
@@ -669,7 +678,7 @@ def main() -> None:
     t.add_argument("--channels", type=int, default=16)
     t.add_argument("--objective", choices=("mse", "clip", "clip-text"), default="mse")
     t.add_argument("--prompts", default=None, help='clip-text: ";"-separated prompts, matched at the ends of equal chunks')
-    t.add_argument("--start", choices=("gif", "circle"), default="gif")
+    t.add_argument("--start", choices=("gif", "circle", "noise"), default="gif")
     t.add_argument("--render", choices=("grey", "red"), default="grey", help="what CLIP sees: grey, or ASAL's red")
     t.add_argument("--fm", default=None, help="clip (default) or fake (dry runs)")
     t.add_argument("--iters", type=int, default=50_000)
@@ -694,7 +703,7 @@ def main() -> None:
     if a.cmd == "train":
         if not (Path(a.out).expanduser() / "state.json").exists():
             if not a.target and (a.start == "gif" or a.objective != "clip-text"):
-                sys.exit("--target is required for a new run (unless --objective clip-text --start circle)")
+                sys.exit("--target is required for a new run (unless --objective clip-text with --start circle or noise)")
             if a.objective == "clip-text" and not a.prompts:
                 sys.exit("--objective clip-text needs --prompts")
         if a.ckpt % a.log:

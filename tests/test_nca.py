@@ -127,3 +127,16 @@ def test_clip_text_circle(tmp_path):
 def test_red_render():
     a = NT.show(np.full((8, 8), 0.5), "red")
     assert a.shape == (224, 224, 3) and a[..., 0].min() > 0 and a[..., 1:].max() == 0
+
+
+def test_noise_start(tmp_path):
+    # ASAL's code start (init_state): uniform in [0, 1) in every channel; a fixed set of 8 for the eval
+    s = {"start": "noise", "channels": 3, "size": 16, "seed": 0}
+    st = NT.Starts(s, None, "cpu")
+    x = st.draw(4)
+    assert x.shape == (4, 3, 16, 16) and 0 <= float(x.min()) and float(x.max()) < 1 and float(x.std()) > 0.2
+    assert torch.equal(st.evalset(), NT.Starts(s, None, "cpu").evalset())           # fixed set is reproducible
+    out = tmp_path / "noise"
+    NT.train(args(out, "", target=None, objective="clip-text", prompts="one cell;two cells", start="noise", channels=2,
+                  render="red", steps=16, window=4, size=16, fm="fake", iters=3, ckpt=3, log=3))
+    assert json.loads((out / "state.json").read_text())["settings"]["start"] == "noise"
