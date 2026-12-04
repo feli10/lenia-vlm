@@ -64,6 +64,8 @@ ASAL FIGURE 4 REPRODUCTION (12-04, agreed with Felix): does this implementation 
   Second try (12-04, after the circle run 15e did not reproduce: the circle froze or grew hatching, order gain ~0):
   --start noise, ASAL's code's init_state (uniform in [0, 1) in every channel), which breaks the circle's symmetry and
   keeps values off the clip bounds; with --channels 1 (their nca_d1) and --channels 16 (memory).
+  Third try (12-04, after noise gave a frame-filling foam, 1 channel, or streaks, 16): --render rgb --channels 3, ASAL's
+  render_state for three channels (the state is the RGB image), so CLIP sees colour as in their figure (Felix).
   --objective clip-text --start gif --prompts "two cells;four cells" runs the same text targets from the urchin's first
   frame. eval for clip-text: per-prompt CLIP similarity (match, order gain), spot and outline counts (the circles are
   blobs on black, where the counters work), films of three starts.
@@ -156,9 +158,23 @@ def start_state(g0: np.ndarray, ch: int) -> torch.Tensor:
     return x
 
 
+def seen(x: torch.Tensor, render: str = "grey") -> torch.Tensor:
+    """What the objective and the eval look at: channel 0 (B, H, W) for grey / red, channels 0-2 (B, 3, H, W) for rgb."""
+    return x[:, :3] if render == "rgb" else x[:, 0]
+
+
+def chw(a: np.ndarray) -> np.ndarray:
+    """A shown frame as (C, H, W) for the spot and outline counters (they sum the channels)."""
+    return a if a.ndim == 3 else a[None]
+
+
 def show(g: np.ndarray, render: str = "grey") -> np.ndarray:
-    """The shown channel (H, W) in [0, 1] -> a 224-px RGB picture, nearest-upscaled: grey (as MaCE's grey render) or
-    red (ASAL's render_state for one channel: red = state, green = blue = 0)."""
+    """The shown frame in [0, 1] -> a 224-px RGB picture, nearest-upscaled: grey (H, W) as MaCE's grey render; red
+    (H, W): ASAL's render_state for one channel (red = state, green = blue = 0); rgb (3, H, W): ASAL's render_state
+    for three channels (the state is the image)."""
+    if render == "rgb":
+        im = Image.fromarray((np.clip(np.transpose(g, (1, 2, 0)), 0, 1) * 255).astype(np.uint8)).resize((TPX, TPX), Image.NEAREST)
+        return np.asarray(im)
     im = Image.fromarray((np.clip(g, 0, 1) * 255).astype(np.uint8)).resize((TPX, TPX), Image.NEAREST)
     a = np.asarray(im.convert("RGB"))
     if render == "red":
@@ -258,7 +274,8 @@ class ClipLoss:
         return F.normalize(self.m.visual_projection(po).float(), dim=1)
 
     def embed(self, g: torch.Tensor) -> torch.Tensor:
-        x = F.interpolate(g[:, None].repeat(1, 3, 1, 1), size=(TPX, TPX), mode="nearest")
+        """(B, H, W) shown channel, or (B, 3, H, W) for --render rgb -> unit vectors."""
+        x = F.interpolate(g if g.dim() == 4 else g[:, None].repeat(1, 3, 1, 1), size=(TPX, TPX), mode="nearest")
         if self.render == "red":
             x = torch.cat([x[:, :1], torch.zeros_like(x[:, 1:])], 1)
         if self.fake:
@@ -284,19 +301,21 @@ def rollout_loss(net: NCA, x0: torch.Tensor, obj, s: dict) -> list:
     for t in range(1, s["steps"] + 1):
         x = net(x)
         if t % gap == 0:
-            ls.append(float(obj(x[:, 0], torch.full((len(x),), t // gap, device=x.device)).mean()))
+            ls.append(float(obj(seen(x, s.get("render", "grey")), torch.full((len(x),), t // gap, device=x.device)).mean()))
     return ls
 
 
 @torch.no_grad()
-def frames(net, x0: torch.Tensor, upto: int, keep) -> dict:
-    """{t: shown channel (H, W) numpy} for t = 0 and every t <= upto with keep(t); net None: the start held still."""
-    x, out = x0[None], {0: x0[0].cpu().numpy()}
+def frames(net, x0: torch.Tensor, upto: int, keep, render: str = "grey") -> dict:
+    """{t: shown frame numpy, (H, W) or (3, H, W) for rgb} for t = 0 and every t <= upto with keep(t); net None: the
+    start held still."""
+    x = x0[None]
+    out = {0: seen(x, render)[0].cpu().numpy()}
     for t in range(1, upto + 1):
         if net is not None:
             x = net(x)
         if keep(t):
-            out[t] = x[0, 0].cpu().numpy()
+            out[t] = seen(x, render)[0].cpu().numpy()
     return out
 
 
@@ -380,7 +399,7 @@ def train(a) -> None:
             hit = t % gap == 0
             if hit.any():
                 k = (t[hit] // gap).to(dev)
-                loss = obj(x[hit.to(dev)][:, 0], k).mean()
+                loss = obj(seen(x[hit.to(dev)], s.get("render", "grey")), k).mean()
                 opt.zero_grad()
                 loss.backward()
                 nn.utils.clip_grad_norm_(net.parameters(), s["clip_grad"])
@@ -399,7 +418,7 @@ def train(a) -> None:
             for tt in range(1, T + 1):
                 x = net(x)
                 if tt % gap == 0:
-                    terms.append(obj(x[:, 0], torch.full((len(x),), tt // gap, device=dev)).mean())
+                    terms.append(obj(seen(x, s.get("render", "grey")), torch.full((len(x),), tt // gap, device=dev)).mean())
             loss = torch.stack(terms).mean()
             opt.zero_grad()
             loss.backward()
@@ -464,7 +483,7 @@ def train_strip(out: Path, s: dict, shown: list, x0: torch.Tensor, dev: str) -> 
     rows = [("target (GIF)", shown)] if s["objective"] != "clip-text" else []
     for name, f in (("untrained", "init.pt"), ("best", "best.pt")):
         if (out / f).exists():
-            fr = frames(load_net(out / f, s["channels"], dev), x0, s["steps"], lambda t: t % gap == 0)
+            fr = frames(load_net(out / f, s["channels"], dev), x0, s["steps"], lambda t: t % gap == 0, s.get("render", "grey"))
             rows.append((name, [show(fr[t], s.get("render", "grey")) for t in sorted(fr)]))
     AT.strip(rows, out / "strip.png")
 
@@ -616,14 +635,14 @@ def eval_text(a) -> None:
     for name, net in nets.items():
         Ss, spots, outl, frs = [], [], [], []
         for i in range(len(X)):
-            fr = frames(net, X[i], upto, keep)
+            fr = frames(net, X[i], upto, keep, rd)
             frs.append(fr)
             ts = [t for t in sorted(fr) if t % gap == 0]
             g = torch.from_numpy(np.stack([fr[gap * k] for k in range(1, n + 1)])).float().to(dev)
             with torch.no_grad():
                 Ss.append((zt @ obj.embed(g).T).cpu().numpy())                # (prompt j, frame k)
-            spots.append([QD.n_bodies(fr[t][None], NCA_SPOT) for t in ts])
-            outl.append([AT.outlines(fr[t][None], NCA_R) for t in ts])
+            spots.append([QD.n_bodies(chw(fr[t]), NCA_SPOT) for t in ts])
+            outl.append([AT.outlines(chw(fr[t]), NCA_R) for t in ts])
         S = np.mean(Ss, 0)
         d = float(np.diag(S).mean())
         r = {"match": round(d, 4), "per_prompt": [round(float(x), 4) for x in np.diag(S)], "S": np.round(S, 4).tolist(),
@@ -679,7 +698,8 @@ def main() -> None:
     t.add_argument("--objective", choices=("mse", "clip", "clip-text"), default="mse")
     t.add_argument("--prompts", default=None, help='clip-text: ";"-separated prompts, matched at the ends of equal chunks')
     t.add_argument("--start", choices=("gif", "circle", "noise"), default="gif")
-    t.add_argument("--render", choices=("grey", "red"), default="grey", help="what CLIP sees: grey, or ASAL's red")
+    t.add_argument("--render", choices=("grey", "red", "rgb"), default="grey",
+                   help="what CLIP sees: grey, ASAL's red (1 channel), or ASAL's rgb (channels 0-2 as colour)")
     t.add_argument("--fm", default=None, help="clip (default) or fake (dry runs)")
     t.add_argument("--iters", type=int, default=50_000)
     t.add_argument("--lr", type=float, default=3e-4)
@@ -706,6 +726,8 @@ def main() -> None:
                 sys.exit("--target is required for a new run (unless --objective clip-text with --start circle or noise)")
             if a.objective == "clip-text" and not a.prompts:
                 sys.exit("--objective clip-text needs --prompts")
+            if a.render == "rgb" and (a.objective != "clip-text" or a.channels < 3):
+                sys.exit("--render rgb needs --objective clip-text and --channels 3 or more")
         if a.ckpt % a.log:
             sys.exit("--ckpt must be a multiple of --log")
         train(a)

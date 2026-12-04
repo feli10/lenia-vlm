@@ -140,3 +140,19 @@ def test_noise_start(tmp_path):
     NT.train(args(out, "", target=None, objective="clip-text", prompts="one cell;two cells", start="noise", channels=2,
                   render="red", steps=16, window=4, size=16, fm="fake", iters=3, ckpt=3, log=3))
     assert json.loads((out / "state.json").read_text())["settings"]["start"] == "noise"
+
+
+def test_rgb_render(tmp_path):
+    # ASAL's render_state for three channels: the state is the image; CLIP and the counters see channels 0-2
+    g = np.zeros((3, 8, 8))
+    g[1] = 1.0
+    a = NT.show(g, "rgb")
+    assert a.shape == (224, 224, 3) and a[..., 1].min() == 255 and a[..., [0, 2]].max() == 0
+    x = torch.rand(2, 5, 8, 8)
+    assert NT.seen(x, "rgb").shape == (2, 3, 8, 8) and torch.equal(NT.seen(x, "grey"), x[:, 0])
+    out = tmp_path / "rgb"
+    NT.train(args(out, "", target=None, objective="clip-text", prompts="one cell;two cells", start="noise", channels=3,
+                  render="rgb", steps=16, window=4, size=16, fm="fake", iters=3, ckpt=3, log=3))
+    NT.eval_(Namespace(out=str(out), fm="fake", persist=2, alt_frame=None, device="cpu"))
+    ev = json.loads((out / "eval.json").read_text())
+    assert len(ev["worlds"]["best"]["spots"][0]) == 5 and (out / "films" / "best.gif").exists()
