@@ -196,3 +196,21 @@ def test_fifth_try_run(tmp_path):
     assert "best, start 6 circles" in ev["worlds"]
     assert abs(ev["worlds"]["best"]["objective"] - st["best"]["loss"]) < 1e-5   # seeded replay is exact
     assert (out / "films" / "best.gif").exists()
+
+
+def test_fig4_score(tmp_path, monkeypatch):
+    # ASAL's Figure 4 frames cut at the borders, and the same order measure on a tiny run (fake CLIP)
+    import fig4_score as FS
+    fr = FS.fig_frames("row1.jpg")
+    assert sorted(fr) == FS.TIMES and fr[0].shape == (348, 348, 3)
+    assert min(float(f[:, 0].mean()) for f in fr.values()) > 60                    # no black border inside the crop
+    out = tmp_path / "fig"
+    NT.train(args(out, "", target=None, objective="clip-text", prompts="one biological cell;two biological cells",
+                  start="mcircle", channels=4, render="learned", p_drop=0.5, prompt_mode="interval", steps=256,
+                  window=16, size=16, fm="fake", iters=2, ckpt=2, log=2, pool=8, batch=2))
+    monkeypatch.setattr(sys, "argv", ["fig4_score.py", "--run", str(out), "--fm", "fake", "--device", "cpu"])
+    FS.main()
+    js = json.loads((out / "fig4_score.json").read_text())
+    names = [r["name"] for r in js["rows"]]
+    assert names[:3] == list(FS.ROWS) and any("6-circle" in n for n in names)
+    assert all(abs(r["match"] - np.mean(np.diag(r["S"]))) < 1e-6 for r in js["rows"])

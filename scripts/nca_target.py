@@ -482,7 +482,7 @@ def train(a) -> None:
                 loss.backward()
                 nn.utils.clip_grad_norm_(net.parameters(), s["clip_grad"])
                 opt.step()
-                block.append(float(loss))
+                block.append(loss.item())
                 hits += int(hit.sum())
             x = x.detach()
             done = t >= T
@@ -503,7 +503,7 @@ def train(a) -> None:
             loss.backward()
             nn.utils.clip_grad_norm_(net.parameters(), s["clip_grad"])
             opt.step()
-            block.append(float(loss))
+            block.append(loss.item())
             hits += len(terms)
         if it % a.log == 0 or it == a.iters:
             row = {"it": it, "train_loss": round(float(np.mean(block)), 6) if block else "", "hits": hits,
