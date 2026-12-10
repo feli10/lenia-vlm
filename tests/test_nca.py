@@ -57,7 +57,7 @@ def make_gif(path: Path, n: int = 11) -> None:
 def args(out, gif, **kw):
     d = dict(out=str(out), target=f"t={gif}", K=6, steps=20, size=16, channels=4, objective="mse", fm=None, iters=6,
              lr=3e-4, pool=8, batch=4, window=4, clip_grad=1.0, bptt="truncated", reset_one=False, seed=0, ckpt=3,
-             log=3, device="cpu", start="gif", render="grey", prompts=None)
+             log=3, device="cpu", start="gif", render="grey", prompts=None, p_drop=0.0, prompt_mode="end")
     d.update(kw)
     return Namespace(**d)
 
@@ -156,3 +156,43 @@ def test_rgb_render(tmp_path):
     NT.eval_(Namespace(out=str(out), fm="fake", persist=2, alt_frame=None, device="cpu"))
     ev = json.loads((out / "eval.json").read_text())
     assert len(ev["worlds"]["best"]["spots"][0]) == 5 and (out / "films" / "best.gif").exists()
+
+
+def test_fifth_try_parts():
+    # stochastic update: about p_drop of the cells keep their state; seeded generator replays exactly
+    torch.manual_seed(0)
+    net = NT.NCA(4, p_drop=0.5)
+    x = torch.rand(1, 4, 32, 32)
+    y = net(x, torch.Generator().manual_seed(1))
+    same = (y == x.clamp(0, 1)).all(1).float().mean()
+    assert 0.4 < float(same) < 0.6
+    assert torch.equal(y, net(x, torch.Generator().manual_seed(1)))
+    # learned colour map: 16 x 3 + 3 extra parameters, image in (0, 1)
+    p0 = sum(p.numel() for p in NT.NCA(16).parameters())
+    pn = NT.NCA(16, paint=True)
+    assert sum(p.numel() for p in pn.parameters()) == p0 + 51
+    im = pn.paint(torch.rand(2, 16, 8, 8))
+    assert im.shape == (2, 3, 8, 8) and 0 < float(im.min()) and float(im.max()) < 1
+    # circles with a random value in every channel on an empty background
+    c = NT.mcircles(3, 5, 64, torch.Generator().manual_seed(0), k=2)
+    assert c.shape == (3, 5, 64, 64) and 0 < float((c > 0).any(1).float().mean()) < 0.3
+    # prompt timing: end = only chunk ends (old behaviour); interval = the chunk each step falls in
+    t = torch.tensor([16, 32, 128, 144, 256])
+    assert NT.prompt_index(t, 128, "end").tolist() == [0, 0, 1, 0, 2]
+    assert NT.prompt_index(t, 128, "interval").tolist() == [1, 1, 1, 2, 2]
+
+
+def test_fifth_try_run(tmp_path):
+    out = tmp_path / "fifth"
+    NT.train(args(out, "", target=None, objective="clip-text", prompts="one biological cell;two biological cells",
+                  start="mcircle", channels=4, render="learned", p_drop=0.5, prompt_mode="interval", steps=16, window=4,
+                  size=16, fm="fake", iters=4, ckpt=2, log=2))
+    st = json.loads((out / "state.json").read_text())
+    assert st["settings"]["p_drop"] == 0.5 and st["settings"]["prompt_mode"] == "interval"
+    rows = list(csv.DictReader(open(out / "log.csv")))
+    assert int(rows[1]["hits"]) == 2 * 4                                     # interval: every window end scores (batch 4)
+    NT.eval_(Namespace(out=str(out), fm="fake", persist=2, alt_frame=None, device="cpu"))
+    ev = json.loads((out / "eval.json").read_text())
+    assert "best, start 6 circles" in ev["worlds"]
+    assert abs(ev["worlds"]["best"]["objective"] - st["best"]["loss"]) < 1e-5   # seeded replay is exact
+    assert (out / "films" / "best.gif").exists()
