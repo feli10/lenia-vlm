@@ -62,6 +62,11 @@ def compute() -> dict:
     out["prompt/map_aim"] = _h(get_prompt(map_prompt(AIM_ALIFE)))
     out["gen/gallery"] = _h(GEN[GALLERY])
     out["gen/pair_judge"] = _h([GEN[PAIR_JUDGE], PAIR_LAYOUT])
+    from lenia.prompts import CELLS_MORE, CELLS_COUNT, CELLS_COUNT_OPTIONS
+    out["prompt/cells_more"] = _h(get_prompt(CELLS_MORE))
+    out["menu/cells_count"] = _h([CELLS_COUNT, CELLS_COUNT_OPTIONS])
+    from lenia.prompts import REPLICATE
+    out["prompt/replicate"] = _h(get_prompt(REPLICATE))
     out["menu/session_match"] = _h(SESSION_MATCH)                 # multiple-choice texts key the cache too
     out["menu/steer_groups"] = _h(STEER)
     out["menu/none"] = NONE
@@ -143,7 +148,10 @@ EXPECTED = {
     "gen/review_aim": "4cc08b71a42d5026",                           # added 2026-11-04 (aim-aware review, arm NS-aim)
     "prompt/map_aim": "bcffe677737ad1ef",                          # added 2026-11-04 (map-prompt test: the aim as entry duel)
     "gen/gallery": "07ced74b42c90cc6",                             # added 2026-11-05 (full run: the gallery's final pick)
-    "gen/pair_judge": "534bf3e5ae85743d"                           # added 2026-11-06 (judge test: Gemini on Felix's pairs)
+    "gen/pair_judge": "534bf3e5ae85743d",                          # added 2026-11-06 (judge test: Gemini on Felix's pairs)
+    "prompt/cells_more": "92eeeaf6cd6693ca",                       # added 2026-12-10 (count_judge: which shows more cells)
+    "menu/cells_count": "b00466b111ce959f",                        # added 2026-12-10 (count_judge: how many cells)
+    "prompt/replicate": "234d57a62f43139e"                         # added 2026-12-10 (asal_target --objective jev)
 }   # recorded 2026-10-28 (cleanup); prompts, founders, mutate, simulate unchanged from before it; menus and interest added before the prompt move
 
 

@@ -74,6 +74,8 @@ class Query:
     first: np.ndarray      # (H, W, 3) uint8
     second: np.ndarray
     sample: int = 0
+    ref: np.ndarray | None = None   # optional third image both are judged against ({T} in the prompt; 12-10). Its
+                                    # hash enters the cache key only when it is set, so other keys are unchanged.
 
 
 @dataclass
@@ -229,6 +231,8 @@ class Judge:
                    "a": image_hash(q.first), "b": image_hash(q.second), "sample": q.sample}
         if self.backend == "fake":
             payload["fake"] = [self.cfg.get("fake_position_bias"), self.cfg.get("fake_noise")]
+        if q.ref is not None:
+            payload["ref"] = image_hash(q.ref)
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
     def judge_many(self, queries: list, desc: str = "judge") -> list[Verdict]:
@@ -471,20 +475,28 @@ class Judge:
         key = self._key_value()
         if self.backend == "decisions":
             p = render_prompt(q.prompt_id, "the first image", "the second image")
+            p = {k: v.replace("{T}", "the target image") for k, v in p.items()}
             img = lambda a: {"type": "image_url", "image_url": {"url": "data:image/png;base64," + png_b64(a)}}
-            body = {"model": self.model, "state": ["First image:", img(q.first), "Second image:", img(q.second)],
+            pre = [] if q.ref is None else ["Target image:", img(q.ref)]
+            body = {"model": self.model, "state": pre + ["First image:", img(q.first), "Second image:", img(q.second)],
                     "questions": {"preference": {"type": "choice", "instructions": p["instructions"],
                                                  "criteria": {"first": p["first"], "second": p["second"]}}}}
             data = self._post(DECISIONS_URL, body, {"Authorization": f"Bearer {key}", "X-Title": "lenia-vlm"})
             cost_of = lambda d: float((d.get("usage") or {}).get("cost") or 0)
         else:   # jev
             p = render_prompt(q.prompt_id, "`first`", "`second`")
+            p = {k: v.replace("{T}", "`target`") for k, v in p.items()}
             ra, rb = (str(uuid.UUID(hex=image_hash(a).ljust(32, "0"))) for a in (q.first, q.second))
             if ra == rb:
                 rb = str(uuid.UUID(hex=hashlib.md5((rb + "b").encode()).hexdigest()))
-            body = {"model": self.model, "state": {"first": ra, "second": rb},
-                    "assets": {ra: {"type": "image", "format": "png", "data_base64": png_b64(q.first)},
-                               rb: {"type": "image", "format": "png", "data_base64": png_b64(q.second)}},
+            state = {"first": ra, "second": rb}
+            assets = {ra: {"type": "image", "format": "png", "data_base64": png_b64(q.first)},
+                      rb: {"type": "image", "format": "png", "data_base64": png_b64(q.second)}}
+            if q.ref is not None:                        # the reference image, named `target`
+                rt = str(uuid.UUID(hex=hashlib.md5((image_hash(q.ref) + "t").encode()).hexdigest()))
+                state["target"] = rt
+                assets[rt] = {"type": "image", "format": "png", "data_base64": png_b64(q.ref)}
+            body = {"model": self.model, "state": state, "assets": assets,
                     "questions": {"preference": {"type": "choice", "instructions": p["instructions"],
                                                  "criteria": {"first": p["first"], "second": p["second"]}}}}
             data = self._post(JEV_URL, body, {"Authorization": f"Bearer {key}", "TypeSafe-Danger-Zone-Images": "true"})

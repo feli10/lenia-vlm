@@ -483,6 +483,36 @@ PROMPTS.setdefault("aux_speckled", {
                     "in uniform, noise-like speckle, like static or grain spread evenly over its bodies?",
     "first": "The world in {A} is more speckled.", "second": "The world in {B} is more speckled."})
 
+# Cell counting (12-10, scripts/count_judge.py; ours): can the judge tell how many cells a picture shows? Validated on
+# frames whose answer is known (the urchin clip, 2 -> 4 cells; ASAL's Fig 4 row 1, 1 -> 2) before any run is scored
+# with it. One wording for real microscopy and for simulations drawn to look like it; small specks and background
+# texture are excluded so ASAL's background blobs and the clip's sperm and debris don't count.
+_CELLS = ("You are shown {N} of cells: a living embryo seen under a microscope, or a picture made to look like one. "
+          "Count only large cell bodies, each with its own outline; ignore small specks, debris and background texture.")
+CELLS_MORE = "cells_more_v1"
+PROMPTS.setdefault(CELLS_MORE, {
+    "instructions": _CELLS.replace("{N}", "two images") + " The two images are {A} and {B}. Which image shows more "
+                    "large, separate cells?",
+    "first": "{A} shows more large, separate cells.", "second": "{B} shows more large, separate cells."})
+CELLS_COUNT = (_CELLS.replace("{N}", "an image") + " The image is {W}. How many large, separate cells does it show?")
+CELLS_COUNT_OPTIONS = {"1": "One large cell.", "2": "Two large cells.", "3": "Three large cells.",
+                       "4": "Four large cells.", "5": "Five or more large cells."}
+
+
+# Replicate a target clip (12-10, asal_target.py --objective jev; ours; wording approved by Felix 12-10): a three-image duel,
+# {T} the target clip as a filmstrip, {A} and {B} two simulated worlds as filmstrips at matching moments. Deliberately no
+# mention of cells, counts or division: the judge decides what "structure and behaviour" means.
+REPLICATE = "replicate_target_v1"
+PROMPTS.setdefault(REPLICATE, {
+    "instructions": ("{T} shows a real biological process filmed under a microscope: six frames from its start to its "
+                     "end, in reading order (left to right, top row first). {A} and {B} each show a simulated world at "
+                     "six matching moments, laid out the same way. We are evolving these simulations so that they "
+                     "replicate the structure and behaviour of the process in {T}. Which simulation is further along "
+                     "the path to replicating it?"),
+    "first": "{A} is further along the path to replicating {T}.",
+    "second": "{B} is further along the path to replicating {T}."})
+
+
 # ---------- lookup ----------
 
 def get_prompt(prompt_id: str) -> dict[str, str]:

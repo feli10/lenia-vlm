@@ -76,6 +76,15 @@ CHANGED FOR MACE, AND WHY:
               the torus; channels as RGB (lenia.render.colorize), scaled by the window's 99.5th percentile because
               MaCE values exceed 1 (Chan Lenia is clipped to [0, 1]).
   targets     --keyframes K (default 6) GIF frames, evenly spaced over the clip (first and last included).
+  Jev arm (12-10, ours; prompt replicate_target_v1 approved by Felix): run ... --objective jev --random 0 --ref "urchin=RUNS/
+      targets/urchin_2to4.gif". No CLIP in the loop: each iteration, every ES candidate is compared with the incumbent
+      (the best world so far, at first the start world) by Jev, shown three filmstrips: the clip as filmed (--ref, 6
+      keyframes, 2 x 3) and the two worlds' 6 keyframe tiles in the run's render. Both orders; the loss is 1 - P(candidate
+      is further along replicating the clip). Sep-CMA-ES uses only the ranking within an iteration, so a duel against a
+      moving incumbent is enough; a candidate with P > 0.5 becomes the incumbent (best.npz). ~32 calls per iteration
+      (~$0.004); --max-usd caps the run (stops cleanly; paid answers are cached, so a resume re-asks nothing). jevcheck
+      (no GPU) checks the judge first: clip vs start world, clip forward vs backward, pairs of earlier runs' best worlds.
+      Dry run: run ... --objective jev --random 0 --judge fake (with the usual --fm fake --size 64 ... settings).
 OURS (not in ASAL): the random control run in the same batches, the eval command (held-out DINOv2 and pixel similarity,
 an order check, persistence past the clip, films).
 
@@ -336,6 +345,8 @@ def objective(ims: list, s: dict, zt: np.ndarray, clip) -> tuple[float, float, f
     """The run's loss for one world's K views: (total, main part, softmax part). --objective clip (default, every run
     before 12-01): ASAL's CLIP loss (+ softmax); mse: mse_loss against the keyframes in grey at 64 px; nmse: nmse_loss,
     + coef_softmax x ASAL's softmax loss on pixel vectors when coef_softmax is set (12-02)."""
+    if s.get("objective") == "jev":                                # scored by duels in run() (jev_losses)
+        return 0.0, 0.0, 0.0
     if s.get("objective", "clip") in ("mse", "nmse"):
         m = (mse_loss if s["objective"] == "mse" else nmse_loss)(ims, zt)
         c = s.get("coef_softmax", 0.0)
@@ -390,6 +401,8 @@ def setup(st: dict, fm: str):
     clip = AsalClip(fm)
     kf, _ = keyframes(st["args"]["target"], s["K"])
     rw, tf = renderer(s, kf)
+    if s.get("objective") == "jev":                               # the judge sees filmstrips (jev_setup)
+        return geno, clip, kf, None, rw, tf
     if s.get("objective", "clip") == "mse":                       # the keyframes in grey at 64 px
         return geno, clip, kf, np.stack([grey_px(tf(im)) for im in kf]), rw, tf
     if s.get("objective", "clip") == "nmse":                      # ... and standardised
@@ -459,6 +472,112 @@ def save_npz(path: Path, **kw) -> None:
 
 # ---------- run ----------
 
+# ---------- --objective jev (12-10, ours): Jev judges which world is further along replicating the clip ----------
+
+SEP = 4   # px between the filmstrip's frames
+
+
+def film_grid(tiles, cols: int = 3) -> np.ndarray:
+    """K tiles (224 x 224 x 3) -> one picture, frames in reading order, rows of `cols`, 4-px dark gaps (2 x 3 for K = 6:
+    680 x 452 px, inside Jev's 280-1568 px)."""
+    tiles = [np.asarray(t, np.uint8) for t in tiles]
+    rows = (len(tiles) + cols - 1) // cols
+    h, w = tiles[0].shape[:2]
+    out = np.full((rows * h + (rows - 1) * SEP, cols * w + (cols - 1) * SEP, 3), 30, np.uint8)
+    for k, t in enumerate(tiles):
+        r, c = divmod(k, cols)
+        out[r * (h + SEP):r * (h + SEP) + h, c * (w + SEP):c * (w + SEP) + w] = t
+    return out
+
+
+def ref_strip(ref: str, K: int) -> np.ndarray:
+    """The reference clip (the GIF as filmed, in colour) at the run's K keyframes, squashed to 224 px as AsalClip."""
+    kf, _ = keyframes(ref, K)
+    return film_grid([styled_target(im, "rgb") for im in kf])
+
+
+def start_tiles(out: Path) -> np.ndarray:
+    return np.load(out / "start.npz")["tiles"]
+
+
+def make_judge(name: str, out: Path, max_usd: float, est: float):
+    from lenia.config import REPO_ROOT, load
+    from lenia.judge import Judge, load_env
+    cfg = load(None)
+    load_env(REPO_ROOT / ".env")
+    jc = {**cfg["judges"]["defaults"], **cfg["judges"][name], "est_cost_per_call_usd": est, "max_run_usd": max_usd}
+    return Judge(name, jc, out / "judge_cache.sqlite", yes=True)
+
+
+def jev_cost(img: np.ndarray) -> float:
+    from lenia.judge import JEV_USD_PER_TOKEN
+    return (3 * img.shape[0] * img.shape[1] / 18 ** 2 + 400) * JEV_USD_PER_TOKEN     # three pictures + the text
+
+
+def jev_setup(st: dict, s: dict, out: Path, a):
+    ref = ref_strip(s["ref"], s["K"])
+    Image.fromarray(ref).save(out / "jev_target.png")
+    return make_judge(s["judge"], out, a.max_usd, jev_cost(ref)), ref
+
+
+def jev_losses(judge, ref: np.ndarray, tiles: np.ndarray, inc_tiles: np.ndarray, desc: str) -> np.ndarray:
+    """Each candidate against the incumbent, in both orders -> 1 - P(candidate further along), order bias removed. A
+    failed call counts as a tie (0.5)."""
+    from lenia.judge import Query
+    from lenia.prompts import REPLICATE
+    inc = film_grid(inc_tiles)
+    qs = []
+    for t in tiles:
+        c = film_grid(t)
+        qs += [Query(REPLICATE, c, inc, ref=ref), Query(REPLICATE, inc, c, ref=ref)]
+    v = judge.judge_many(qs, desc)
+    pf = [x.p_first if x.ok else 0.5 for x in v]
+    p = np.array([(pf[2 * k] + 1 - pf[2 * k + 1]) / 2 for k in range(len(tiles))])
+    return 1 - p
+
+
+def jevcheck(a) -> None:
+    """Sanity check before a jev run (12-10, ours; no GPU, a few cents): the target clip in grey (as the worlds are
+    shown) against the start world; the clip forward against the clip backward; every pair among the start world
+    and the best worlds of earlier runs (their stored keyframe tiles). Both orders throughout."""
+    from lenia.judge import Query
+    from lenia.prompts import REPLICATE
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    ref = ref_strip(a.ref, a.keyframes)
+    Image.fromarray(ref).save(out / "jev_target.png")
+    kf, _ = keyframes(a.target, a.keyframes)
+    clip_grey = [styled_target(im, "grey") for im in kf]
+    worlds = {}
+    runs = [Path(r) for r in a.runs.split(",") if r]
+    if runs:
+        worlds["start world"] = np.load(runs[0] / "start.npz")["tiles"]
+    for r in runs:
+        worlds[f"{r.name} best"] = np.load(r / "best.npz")["tiles"]
+    pairs = [("clip (grey)", "start world", film_grid(clip_grey), film_grid(worlds["start world"]))] if runs else []
+    pairs.append(("clip forward", "clip backward", film_grid(clip_grey), film_grid(clip_grey[::-1])))
+    names = list(worlds)
+    pairs += [(x, y, film_grid(worlds[x]), film_grid(worlds[y])) for i, x in enumerate(names) for y in names[i + 1:]]
+    judge = make_judge(a.judge, out, a.max_usd, jev_cost(ref))
+    qs = []
+    for _, _, ix, iy in pairs:
+        qs += [Query(REPLICATE, ix, iy, ref=ref), Query(REPLICATE, iy, ix, ref=ref)]
+    v = judge.judge_many(qs, "jevcheck")
+    L = [f"# Jev sanity check for --objective jev (judge {a.judge}, spent ${judge.cache.total_cost():.4f})", "",
+         "P(x) = probability Jev picks x as further along replicating the target, both orders averaged; "
+         "'x first' / 'x second' are the two orders.", "",
+         "| x | y | P(x) | P(x) with x first | P(x) with x second |", "|---|---|---|---|---|"]
+    for k, (x, y, _, _) in enumerate(pairs):
+        a1, a2 = v[2 * k], v[2 * k + 1]
+        p1 = a1.p_first if a1.ok else float("nan")
+        p2 = 1 - a2.p_first if a2.ok else float("nan")
+        L.append(f"| {x} | {y} | {(p1 + p2) / 2:.3f} | {p1:.3f} | {p2:.3f} |")
+    strip([(n, worlds[n]) for n in names] + [("clip (grey)", clip_grey)], out / "jevcheck_worlds.png")
+    text = "\n".join(L) + "\n"
+    (out / "jevcheck.md").write_text(text)
+    print(text)
+
+
 def run(a) -> None:
     from lenia import backend
     out = Path(a.out)
@@ -478,6 +597,12 @@ def run(a) -> None:
              "sigma": a.sigma, "clip1": 1.0, "random": a.random, "seed": a.seed, "fm": a.fm,
              "coef_softmax": a.coef_softmax, "temp_softmax": a.temp_softmax, "render": a.render,
              "objective": a.objective}
+        if a.objective == "jev":
+            if a.random:
+                sys.exit("--objective jev runs without the random control (--random 0); a random-only control can run later")
+            if a.coef_softmax:
+                sys.exit("--coef-softmax does not apply to --objective jev")
+            s.update(judge=a.judge, ref=a.ref or a.target)
         if a.objective == "mse" and a.coef_softmax:
             sys.exit("--coef-softmax works with --objective clip (CLIP vectors) or nmse (pixel vectors), not mse")
         st = {"args": {"target": a.target, "center": a.center, "iters": a.iters or 1000}, "settings": s,
@@ -504,6 +629,12 @@ def run(a) -> None:
         print(f"genome: {geno.n_dyn} dynamics + {geno.n - geno.n_dyn} pattern numbers; start world loss "
               f"{l0[0][0]:.4f} (prompt {l0[0][1]:.4f}, softmax {l0[0][2]:.4f} x {s.get('coef_softmax', 0)}); "
               f"{iters} iterations x ({s['pop']} + {s['random']} random) simulations", file=sys.stderr)
+    judge, ref_img = jev_setup(st, s, out, a) if s.get("objective") == "jev" else (None, None)
+    if judge is not None and "jev_start" not in st:
+        st["jev_start"] = True                                   # the start world is the first incumbent
+        best = {"genome": np.zeros(geno.n), "loss": np.float64(0.5), "parts": np.array([0.5, 0.5, 0.0]),
+                "tiles": start_tiles(out)}
+        st["incumbent_changes"] = []
     # the log lives in state.json and is rewritten to log.csv at every checkpoint (11-28: the urchin run's appended
     # log.csv lost iterations 1-910 on a Drive resume; appending also repeated rows after a resume)
     st.setdefault("log", [])
@@ -533,9 +664,20 @@ def run(a) -> None:
         Xr = rng.normal(0, 0.1, (s["random"], geno.n)) if s["random"] else np.zeros((0, geno.n))
         L, T = evaluate(np.concatenate([X, Xr]), geno, clip, zt, s, a.batch or (s["pop"] + s["random"]), rw)
         le, lr = L[:s["pop"], 0], L[s["pop"]:, 0]
+        if judge is not None:                                      # 1 - P(beats the incumbent), both orders
+            from lenia.judge import BudgetError
+            try:
+                le = jev_losses(judge, ref_img, T[:s["pop"]], best["tiles"], f"jev it {st['it'] + 1}")
+            except BudgetError as e:                               # the last checkpoint stands; paid answers are cached
+                sys.exit(f"stopped at iteration {st['it'] + 1}: {e}")
+            L[:s["pop"]] = np.stack([le, 1 - le, np.zeros_like(le)], 1)
         es.tell(X, le)
         i = int(np.argmin(le))
-        if le[i] < best["loss"]:                                   # genomes kept in float64 (11-28: float32 broke replay)
+        if judge is not None:
+            if le[i] < 0.5:                                        # beat the incumbent: becomes the new incumbent
+                best = {"genome": X[i].copy(), "loss": np.float64(le[i]), "parts": L[i], "tiles": T[i]}
+                st["incumbent_changes"].append([st["it"] + 1, round(float(1 - le[i]), 4)])
+        elif le[i] < best["loss"]:                                 # genomes kept in float64 (11-28: float32 broke replay)
             best = {"genome": X[i].copy(), "loss": np.float64(le[i]), "parts": L[i], "tiles": T[i]}
         if len(lr) and lr.min() < rbest["loss"]:
             j = int(np.argmin(lr))
@@ -548,6 +690,13 @@ def run(a) -> None:
                           round(time.time() - t0, 1)])
         if st["it"] % a.ckpt == 0 or st["it"] == iters:
             checkpoint()
+            if judge is not None:
+                ch = st["incumbent_changes"]
+                print(f"it {st['it']}/{iters}: best P(beats incumbent) this iteration {1 - le.min():.3f}, mean "
+                      f"{1 - le.mean():.3f}; incumbent changed {len(ch)} times (last at {ch[-1][0] if ch else '-'}); "
+                      f"Jev spent ${judge.cache.total_cost():.3f}; sigma {es.s['sigma_scale']:.4f} "
+                      f"({time.time() - t0:.1f} s/it)", file=sys.stderr)
+                continue
             bp = best.get("parts", (best["loss"], best["loss"], 0.0))     # runs before 11-28 have no parts
             print(f"it {st['it']}/{iters}: ES best {es.s['best_fitness']:.4f} (prompt {bp[1]:.4f}, softmax {bp[2]:.3f}), "
                   f"random best {float(rbest['loss']):.4f}, start {st['start_loss']:.4f}, sigma {es.s['sigma_scale']:.4f} "
@@ -655,8 +804,10 @@ def eval_(a) -> None:
     L += ["", f"Counted at steps {res['start']['sample_steps']} (the first {s['K']} are the matched frames; the rest run "
           f"on past the clip). Outlines: bodies separated by empty space (asal_target.outlines). Spots: mace_qd.n_bodies, "
           f"which also counts bright spots inside one body.",
-          "Replay check (objective): " + ", ".join(f"{k} stored {v:.5f}, replayed {res[k]['clip_loss_replayed']:.5f}"
-                                                  for k, v in stored.items() if v is not None and k in res) + ".",
+          ("Replay check: none for --objective jev (a stored loss is 1 - P(beat the incumbent of that iteration), "
+           "which a replay can't recompute)." if s.get("objective") == "jev" else
+           "Replay check (objective): " + ", ".join(f"{k} stored {v:.5f}, replayed {res[k]['clip_loss_replayed']:.5f}"
+                                                   for k, v in stored.items() if v is not None and k in res) + "."),
           "", "Pictures: strip.png (from the run), persist.png, films/*.gif."]
     (out / "report.md").write_text("\n".join(L) + "\n")
     print("\n".join(L))
@@ -914,9 +1065,13 @@ def main() -> None:
                    help="weight of ASAL's softmax loss (0 = the original ASAL objective; their temporal example: 0.1). With "
                         "--objective nmse it runs on pixel vectors (ours, 12-02)")
     r.add_argument("--temp-softmax", type=float, default=0.01)
-    r.add_argument("--objective", default="clip", choices=("clip", "mse", "nmse"),
+    r.add_argument("--objective", default="clip", choices=("clip", "mse", "nmse", "jev"),
                    help="clip = ASAL's CLIP loss (default); mse = pixel MSE at 64 px against the keyframes (ours, 12-01); "
-                        "nmse = the same with both images standardised (2 x (1 - pixel correlation))")
+                        "nmse = the same with both images standardised (2 x (1 - pixel correlation)); jev = Jev duels "
+                        "against the incumbent with --ref as the target clip (ours, 12-10)")
+    r.add_argument("--judge", default="jev", help="--objective jev: the judge (configs/lenia.yaml; fake for dry runs)")
+    r.add_argument("--ref", default=None, help="--objective jev: the clip the judge sees (default --target), e.g. the raw GIF")
+    r.add_argument("--max-usd", type=float, default=3.0, help="--objective jev: hard cap on this run's judge spend")
     r.add_argument("--render", default="rgb", choices=("rgb", "grey", "greymatch", "edges"),
                    help="what CLIP sees, on both sides (rgb = ASAL's channels-as-colour; the others: rendercheck styles)")
     r.add_argument("--seed", type=int, default=0)
@@ -948,8 +1103,16 @@ def main() -> None:
     f.add_argument("--ms", type=int, default=50, help="milliseconds per frame")
     f.add_argument("--backend", default=None)
     sub.add_parser("escheck")
+    j = sub.add_parser("jevcheck")
+    j.add_argument("--out", required=True)
+    j.add_argument("--target", required=True, help="the cleaned clip (shown in grey, as the worlds are)")
+    j.add_argument("--ref", required=True, help="the clip the judge sees as the target (the GIF as filmed)")
+    j.add_argument("--runs", default="", help="comma-separated finished run folders (start.npz, best.npz), grey render")
+    j.add_argument("--keyframes", type=int, default=6)
+    j.add_argument("--judge", default="jev")
+    j.add_argument("--max-usd", type=float, default=0.2)
     a = ap.parse_args()
-    {"run": run, "eval": eval_, "rendercheck": rendercheck, "film": film, "escheck": escheck}[a.cmd](a)
+    {"run": run, "eval": eval_, "rendercheck": rendercheck, "film": film, "escheck": escheck, "jevcheck": jevcheck}[a.cmd](a)
 
 
 if __name__ == "__main__":
