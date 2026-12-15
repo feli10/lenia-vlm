@@ -513,6 +513,18 @@ PROMPTS.setdefault(REPLICATE, {
     "second": "{B} is further along the path to replicating {T}."})
 
 
+# Word verification (12-14, scripts/word_verify.py; ours): does a world read as the noun an embedder gave it? One final
+# frame, a menu of four nouns (the embedders' claims mixed with random THINGS nouns, in a shuffled order) and "none".
+# Same wording for Jev and for Felix's blind page. The frame is a single still, not WORLD's four snapshots.
+WORD_PICK = ("You are shown one picture of a simulated world from a continuous cellular automaton, a kind of artificial "
+             "life: coloured patterns on a flat surface, seen from above, at one moment. The picture is {W}. People "
+             "sometimes see familiar things in these worlds: an animal, a plant, an object or a shape. Which of the "
+             "listed things does the picture look most like? Judge only by how it looks, as a person glancing at it "
+             "would. Choose none if it does not clearly look like any of them.")
+WORD_PICK_NOUN = "It looks most like: {noun}."
+WORD_PICK_NONE = "None of these: it does not clearly look like any of the listed things."
+
+
 # ---------- lookup ----------
 
 def get_prompt(prompt_id: str) -> dict[str, str]:
