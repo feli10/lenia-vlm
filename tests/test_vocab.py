@@ -64,6 +64,14 @@ def test_end_to_end(tmp_path=None):
     assert ag["set"] == "30464" and 0 <= ag["agreed"] <= 12 and 0 < ag["p"] <= 1
     for f in ("report.md", "sheet_clip.png", "sheet_siglip2.png", "sheet_agreed.png"):
         assert (run / "vocab" / f).exists()
+    sys.argv = ["vocab_check.py", "--run", str(run), "--nouns", str(tmp_path / "n.txt"), "--fm", "fake", "--draws", "20",
+                "--render", "mass"]
+    try:
+        VC.main()
+    finally:
+        sys.argv = argv
+    js2 = json.loads((run / "vocab-mass" / "vocab.json").read_text())
+    assert js2["render"] == "mass" and js2["recall"] != js["recall"]
 
 
 if __name__ == "__main__":

@@ -79,9 +79,47 @@ def test_end_to_end(tmp_path=None):
     rep = (d / "wordcheck" / "report.md").read_text()
     assert "Felix's blind sample (40 of 40 answered)" in rep and "Pass" in rep and "a frog" in rep
     assert (d / "wordcheck" / "sheet_verified.png").exists()
+    # colour check: three more renders (fake judge), a fake embedder rerun, then the comparison
+    v = json.loads((d / "vocab" / "vocab.json").read_text())
+    for r in ("gbr", "brg"):
+        (d / f"vocab-{r}").mkdir()
+        for m in ("clip", "siglip2"):
+            v["dictionary"][m]["covered_nouns"] = 7
+            W = v["dictionary"][m]["worlds"]
+            W["w001"] = ["noun59"] + W["w001"][1:]            # one world's top noun changes when redrawn
+        (d / f"vocab-{r}" / "vocab.json").write_text(json.dumps(v))
+    v0 = json.loads((d / "vocab" / "vocab.json").read_text())
+    for m in ("clip", "siglip2"):
+        v0["dictionary"][m]["covered_nouns"] = 9
+    (d / "vocab" / "vocab.json").write_text(json.dumps(v0))
+    try:
+        for r in ("gbr", "brg", "mass"):
+            sys.argv = ["word_verify.py", "run", "--run", str(d), "--judge", "fake", "--render", r]
+            WV.main()
+    finally:
+        sys.argv = argv
+    for r in ("gbr", "brg", "mass"):
+        assert (d / "wordcheck" / f"results-{r}.json").exists() and (d / "wordcheck" / f"judge_cache-{r}.sqlite").exists()
+    col = (d / "wordcheck" / "colour.md").read_text()
+    assert "palette-free (orig, gbr and brg)" in col and "orig and mass" in col and "noun59" not in col
+    assert "| gbr | clip |" in col and "(orig 9)" in col
+
+
+def test_recolor():
+    rng = np.random.default_rng(0)
+    t = rng.integers(0, 256, (3, 8, 8, 3), dtype=np.uint8)
+    g, b = WV.recolor(t, "gbr"), WV.recolor(t, "brg")
+    assert (g[..., 0] == t[..., 1]).all() and (g[..., 2] == t[..., 0]).all()
+    assert (WV.recolor(g, "gbr") == b).all() and (WV.recolor(b, "gbr") == t).all()    # a 3-cycle
+    m = WV.recolor(t, "mass")
+    assert m.shape == t.shape and (m[..., 0] == m[..., 1]).all() and m.max() == 255
+    s = t.astype(float).sum(-1)
+    i, j = np.unravel_index(np.argmin(s[0]), s[0].shape)
+    assert m[0, i, j, 0] == m[0].min()                                                   # darkest stays darkest
 
 
 if __name__ == "__main__":
     test_plan()
+    test_recolor()
     test_end_to_end()
     print("ok")

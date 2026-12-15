@@ -16,6 +16,16 @@ Jev can stand in for him.
   python3 scripts/word_verify.py report --run RUNS/asal-illum-s1          # (also printed after run) -> report.md
   Offline dry run: build, then run, with --out /tmp/wv-fake, and run with --judge fake.
 
+Colour (12-14, Felix's question; ours): do the picks come from structure or from our palette? The same 512 questions on
+the same worlds drawn another way (vocab_check.recolor: gbr and brg swap the colours exactly, mass draws total mass in
+gray), each in its own judge cache and results-<render>.json:
+  python3 scripts/word_verify.py run --run RUNS/asal-illum-s1 --render gbr     # and brg, mass; about $0.045 each
+  python3 scripts/word_verify.py colour --run RUNS/asal-illum-s1               # -> colour.md (also printed after a run)
+colour.md compares the renders: Jev's claim rates (real, control); per world, whether a claim survives the swaps
+("palette-free": a claim picked in orig, gbr and brg) or the gray mass; which nouns are lost; agreement with Felix's 40
+(answered in the original colours) under each criterion; and, where <run>/vocab-<render>/vocab.json exists (Colab,
+vocab_check.py --render), how many worlds keep their CLIP / SigLIP2 top noun when redrawn.
+
 Input: <run>/snapshots/pop_<set>.npz (asal_illum.py run) and <run>/vocab/vocab.json (vocab_check.py: each world's CLIP
 and SigLIP2 top-5 nouns); the noun list, default <run>/things_concepts.tsv. The set is vocab.json's last set.
 Questions (lenia.prompts WORD_PICK): the final frame, upscaled from 224 to 448 px (Jev needs 280-1568 px per side).
@@ -51,7 +61,7 @@ import asal_illum as AI
 from lenia.config import REPO_ROOT, load
 from lenia.judge import JEV_USD_PER_TOKEN, ChoiceQuery, Judge, load_env
 from lenia.prompts import WORD_PICK, WORD_PICK_NONE, WORD_PICK_NOUN
-from vocab_check import read_nouns, sheet
+from vocab_check import RENDERS, read_nouns, recolor, sheet
 
 N_NOUNS, PX = 4, 448
 HUMAN_REAL, HUMAN_CONTROL = 30, 10
@@ -102,10 +112,15 @@ def human_sample(qs: list, seed: int) -> list:
     return [ids[j] for j in rng.permutation(len(ids))]
 
 
-def frames(run, set_name: str) -> dict:
+def frames(run, set_name: str, render: str = "orig") -> dict:
     s = AI.load_set(Path(run), set_name)
     up = lambda t: np.asarray(Image.fromarray(np.asarray(t, np.uint8)).resize((PX, PX), Image.BILINEAR))  # noqa: E731
-    return {w: up(t) for w, t in zip(s["ids"], s["tiles"])}
+    return {w: up(t) for w, t in zip(s["ids"], recolor(s["tiles"], render))}
+
+
+def tag(render: str) -> str:
+    """File suffix: none for the original colours (the files of the first run), -<render> otherwise."""
+    return "" if render == "orig" else f"-{render}"
 
 
 def b64png(img: np.ndarray) -> str:
@@ -154,18 +169,18 @@ def run(a) -> None:
     qs = meta["questions"]
     n = 2 * len(qs)
     est = n * (PX * PX / 18 ** 2 + 350) * JEV_USD_PER_TOKEN       # ~1 token per 18 x 18 px, plus the text
-    print(f"{n} calls ({len(qs)} questions, two option orders); estimated ${est:.3f} on Jev (cap --max-usd {a.max_usd})",
-          file=sys.stderr)
+    print(f"{n} calls ({len(qs)} questions, two option orders, render {a.render}); estimated ${est:.3f} on Jev "
+          f"(cap --max-usd {a.max_usd})", file=sys.stderr)
     if a.dry_run:
         return
     if a.judge != "fake" and est > a.max_usd:
         sys.exit("estimate exceeds --max-usd; nothing called")
-    F = frames(a.run, meta["set"])
+    F = frames(a.run, meta["set"], a.render)
     cfg = load(a.config)
     load_env(REPO_ROOT / ".env")
     jc = {**cfg["judges"]["defaults"], **cfg["judges"][a.judge], "est_cost_per_call_usd": est / n,
           "max_run_usd": a.max_usd}
-    judge = Judge(a.judge, jc, out / "judge_cache.sqlite", yes=True)
+    judge = Judge(a.judge, jc, out / f"judge_cache{tag(a.render)}.sqlite", yes=True)
     cq = []
     for q in qs:
         for order in (q["order"], q["order"][::-1]):
@@ -181,10 +196,10 @@ def run(a) -> None:
         slots = [[p[f"n{q['nouns'].index(x)}"] for x in order] + [p[NONE]] for order, p in got]
         tops = [name(max(p, key=p.get)) for _, p in got]
         ans.append({"id": q["id"], "probs": probs, "slots": slots, "tops": tops})
-    res = {"judge": a.judge, "model": judge.model, "snapshots": judge.cache.snapshots(),
+    res = {"judge": a.judge, "model": judge.model, "render": a.render, "snapshots": judge.cache.snapshots(),
            "spent_usd": judge.cache.total_cost(), "answers": ans}
-    (out / "results.json").write_text(json.dumps(res, indent=1))
-    report(a)
+    (out / f"results{tag(a.render)}.json").write_text(json.dumps(res, indent=1))
+    report(a) if a.render == "orig" else colour(a)
 
 
 # ---------- report ----------
@@ -304,6 +319,85 @@ def report(a) -> None:
     print(text)
 
 
+# ---------- colour ----------
+
+def colour(a) -> None:
+    out, run = out_dir(a), Path(a.run)
+    meta = json.loads((out / "questions.json").read_text())
+    Q = meta["questions"]
+    byid = {q["id"]: q for q in Q}
+    R = {}
+    for r in RENDERS:
+        f = out / f"results{tag(r)}.json"
+        if f.exists():
+            ans = json.loads(f.read_text())["answers"]
+            R[r] = {x["id"]: (None if x["probs"] is None else max(x["probs"], key=x["probs"].get)) for x in ans}
+    if "orig" not in R:
+        sys.exit(f"{out}/results.json not found: run the original colours first")
+    ok = lambda r, i: claimed(byid[i], R[r].get(i))                                    # noqa: E731
+    crit = {f"{r} alone": (lambda i, r=r: ok(r, i)) for r in R}
+    if {"gbr", "brg"} <= set(R):
+        crit["palette-free (orig, gbr and brg)"] = lambda i: ok("orig", i) and ok("gbr", i) and ok("brg", i)
+    if "mass" in R:
+        crit["orig and mass"] = lambda i: ok("orig", i) and ok("mass", i)
+    L = [f"# Colour check: set {meta['set']}, Jev, renders {', '.join(R)}", "",
+         "A claim = the top choice is CLIP's or SigLIP2's noun (the nouns were chosen on the original colours). gbr / brg "
+         "swap the colours exactly; mass is total mass in gray. Felix answered in the original colours.", "",
+         "| criterion | real | control | real - control | agreement with Felix (n) |", "|---|---|---|---|---|"]
+    felix = {}
+    if (out / "felix.json").exists():
+        felix = {r["id"]: r["pick"] for r in json.loads((out / "felix.json").read_text()) if r.get("pick")}
+    for name, f in crit.items():
+        real = np.mean([f(q["id"]) for q in Q if q["kind"] == "real"])
+        ctrl = np.mean([f(q["id"]) for q in Q if q["kind"] == "control"])
+        hs = [i for i in meta["human"] if i in felix]
+        ag = np.mean([f(i) == claimed(byid[i], felix[i]) for i in hs]) if hs else float("nan")
+        L.append(f"| {name} | {real:.2f} | {ctrl:.2f} | {real - ctrl:+.2f} | {ag:.0%} ({len(hs)}) |")
+    if len(R) > 1:
+        L += ["", "Nouns Jev accepts in the original colours, by whether they survive each other render "
+              "(kept / lost, over real questions):", ""]
+        for r in [x for x in R if x != "orig"]:
+            kept, lost = {}, {}
+            for q in Q:
+                if q["kind"] == "real" and ok("orig", q["id"]):
+                    n = R["orig"][q["id"]]
+                    (kept if ok(r, q["id"]) else lost)[n] = (kept if ok(r, q["id"]) else lost).get(n, 0) + 1
+            fmt = lambda d: ", ".join(f"{k} {v}" for k, v in sorted(d.items(), key=lambda t: -t[1]))   # noqa: E731
+            L += [f"- **{r}:** kept on {sum(kept.values())}, lost on {sum(lost.values())}.",
+                  f"  - kept: {fmt(kept)}", f"  - lost: {fmt(lost)}"]
+    V = {}
+    for r in RENDERS:
+        f = run / ("vocab" if r == "orig" else f"vocab-{r}") / "vocab.json"
+        if f.exists():
+            V[r] = json.loads(f.read_text())["dictionary"]
+    if "orig" in V and len(V) > 1:
+        L += ["", "## The embedders on redrawn worlds (vocab_check --render)", "",
+              "| render | model | top noun unchanged | original top noun still in top 5 | distinct top nouns |",
+              "|---|---|---|---|---|"]
+        for r in [x for x in V if x != "orig"]:
+            for m in ("clip", "siglip2"):
+                W0, W1 = V["orig"][m]["worlds"], V[r][m]["worlds"]
+                ws = [w for w in W0 if w in W1]
+                same = np.mean([W0[w][0] == W1[w][0] for w in ws])
+                in5 = np.mean([W0[w][0] in W1[w] for w in ws])
+                L.append(f"| {r} | {m} | {same:.2f} | {in5:.2f} | {V[r][m]['covered_nouns']} "
+                         f"(orig {V['orig'][m]['covered_nouns']}) |")
+        for m in ("clip", "siglip2"):
+            stay, go = {}, {}
+            swaps = [x for x in ("gbr", "brg") if x in V]
+            for w, top in V["orig"][m]["worlds"].items():
+                if swaps:
+                    d = stay if all(V[x][m]["worlds"].get(w, [None])[0] == top[0] for x in swaps) else go
+                    d[top[0]] = d.get(top[0], 0) + 1
+            if swaps:
+                L.append(f"- {m}, top nouns that stay under both colour swaps: "
+                         + ", ".join(f"{k} {v}" for k, v in sorted(stay.items(), key=lambda t: -t[1])[:25])
+                         + "; that change: " + ", ".join(f"{k} {v}" for k, v in sorted(go.items(), key=lambda t: -t[1])[:25]))
+    text = "\n".join(L) + "\n"
+    (out / "colour.md").write_text(text)
+    print(text)
+
+
 PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>What does it look like?</title><style>
 body{font-family:system-ui,sans-serif;margin:0;background:#f4f4f2;color:#222}
@@ -360,7 +454,7 @@ render();
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
-    for c in ("build", "run", "report"):
+    for c in ("build", "run", "report", "colour"):
         s = sub.add_parser(c)
         s.add_argument("--run", required=True, help="the ASAL illumination run (asal_illum.py run --out)")
         s.add_argument("--out", help="default <run>/wordcheck")
@@ -374,8 +468,10 @@ def main() -> None:
             s.add_argument("--max-usd", type=float, default=0.10)
             s.add_argument("--dry-run", action="store_true")
             s.add_argument("--config", default=None)
+            s.add_argument("--render", default="orig", choices=RENDERS,
+                           help="draw the worlds another way (vocab_check.recolor); results-<render>.json")
     a = p.parse_args()
-    {"build": build, "run": run, "report": report}[a.cmd](a)
+    {"build": build, "run": run, "report": report, "colour": colour}[a.cmd](a)
 
 
 if __name__ == "__main__":

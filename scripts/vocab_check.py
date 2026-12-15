@@ -29,6 +29,10 @@ Agreement between two embedders is not a check that a world looks like the noun;
 CLIP ViT-B/32 is the model the illumination search used for its novelty, so its scores are not independent of the
 search; SigLIP2 is.
 
+--render (12-14, Felix's colour question; ours): look the same worlds up drawn another way, from the stored tiles, to
+see which nouns come from structure and which from our palette: gbr / brg swap the colours (exact: MaCE draws channel c
+as colour c with one shared brightness scale), mass draws total mass in gray (see recolor). Default out <run>/vocab-<render>.
+
 Writes <out> (default <run>/vocab): report.md, vocab.json, sheet_clip.png and sheet_siglip2.png (the 40 nouns with the
 best match and their world, as Sam's Fig 2d), sheet_agreed.png (worlds both embedders name, with the shared noun).
 From papers: Semantic Recall and THINGS (Earle et al. 2026). Ours: the set comparison, the agreement test, the sheets.
@@ -49,6 +53,29 @@ import asal_illum as AI
 CLIP_MODEL = AI.CLIP_MODEL                             # openai/clip-vit-base-patch32, the search's own
 SIGLIP_MODEL = "google/siglip2-base-patch16-224"       # held out; Sam's paper used "SigLIP2-B"
 TOPK = 5
+RENDERS = ("orig", "gbr", "brg", "mass")
+
+
+def recolor(tiles: np.ndarray, render: str) -> np.ndarray:
+    """(N, H, W, 3) uint8 final-frame tiles -> the same worlds drawn another way (12-14, ours).
+    MaCE draws channel c as colour c with one brightness scale shared by the channels (render.colorize via
+    asal_illum.final_img, then a linear resize), so permuting the colour planes is an exact palette swap: gbr shows
+    (G, B, R) as (R, G, B), brg (B, R, G). mass: total mass in gray with its own 99.5th-percentile scale, as final_img
+    scales a frame; computed from the tiles as R + G + B, exact except where a channel was clipped (the top 0.5% of
+    values) and for uint8 rounding."""
+    t = np.asarray(tiles)
+    if render == "orig":
+        return t
+    if render == "gbr":
+        return np.ascontiguousarray(t[..., [1, 2, 0]])
+    if render == "brg":
+        return np.ascontiguousarray(t[..., [2, 0, 1]])
+    if render == "mass":
+        m = t.astype(np.float32).sum(-1)
+        scale = np.maximum(np.percentile(m.reshape(len(m), -1), 99.5, axis=1), 1e-6)[:, None, None]
+        g = (np.clip(m / scale, 0, 1) * 255).astype(np.uint8)
+        return np.repeat(g[..., None], 3, -1)
+    raise ValueError(f"unknown render {render!r}; choose from {RENDERS}")
 
 
 # ---------- nouns and embedders ----------
@@ -195,22 +222,26 @@ def main() -> None:
     ap.add_argument("--device", default=None)
     ap.add_argument("--draws", type=int, default=200)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--render", default="orig", choices=RENDERS, help="draw the worlds another way (see recolor)")
     a = ap.parse_args()
 
     run = Path(a.run)
-    out = Path(a.out) if a.out else run / "vocab"
+    out = Path(a.out) if a.out else run / ("vocab" if a.render == "orig" else f"vocab-{a.render}")
     out.mkdir(parents=True, exist_ok=True)
     nouns = read_nouns(Path(a.nouns))
     names = AI.snap_names(run)
     if not names:
         raise SystemExit(f"{run}/snapshots has no pop_*.npz")
     sets = {n: AI.load_set(run, n) for n in names}
+    for s in sets.values():
+        s["tiles"] = recolor(s["tiles"], a.render)
     last = names[-1]
     m = min(len(s["ids"]) for s in sets.values())
     rng = np.random.default_rng(a.seed)
     E = embedders(a.fm, a.device)
 
     res = {"run": str(run), "nouns": len(nouns), "nouns_file": a.nouns, "template": a.template, "fm": a.fm,
+           "render": a.render,
            "models": {"clip": CLIP_MODEL, "siglip2": SIGLIP_MODEL} if a.fm == "real" else "fake",
            "sets": {n: len(s["ids"]) for n, s in sets.items()}, "matched_size": m, "recall": {}, "dictionary": {}}
     S_last = {}
