@@ -24,7 +24,7 @@ uv run python scripts/mace_qd.py run --out /tmp/qd-dry --judge fake --embed-mode
     --init 8 --size 96 --warmup 200 --render 120 --gap 40
 ```
 
-GPU runs go on Colab: `colab/mace.ipynb`. Run folders live in Google Drive `lenia-runs/` and are
+GPU runs go on Colab: `colab/mace.ipynb` (the word-library side project: `colab/library.ipynb`). Run folders live in Google Drive `lenia-runs/` and are
 rsynced to `runs/` (git-ignored) for analysis on the Mac. Most scripts other than `mace_qd.py run` read
 earlier runs from there; ask Felix for the folders you need.
 
@@ -53,6 +53,7 @@ earlier runs from there; ask Felix for the folders you need.
 | `scripts/breed.py` | breed MaCE-Lenia worlds by hand, Picbreeder style: a local page shows a parent and its mutants as films (grown and filmed exactly as the map and rating sessions do), click to select, choose the mutation strength, star, go back; starts from random founders or a run's map elites; every generation and pick is logged for later analysis |
 | `scripts/maptest.py` | map-prompt test: the base search with the user's aim as entry duel (`mace_qd.py run --like --aim`) vs "complex, life-like": map and texture `stats`, a blind matched-cell interest session (`build`, `rate`, `report`) |
 | `scripts/nca_target.py` | NCA baseline for the GIF target (12-03): ASAL's NCA network and temporal-target recipe (truncated backpropagation through time, pool 256), trained from the clip's first frame with pixel MSE or CLIP, or with text prompts from random circles (`--objective clip-text`, the reproduction of ASAL's Fig 4); `eval` gives `asal_target.py eval`'s measures plus generalisation starts |
+| `scripts/vocab_check.py` | word library, step 0 (12-12): the THINGS nouns looked up in a saved ASAL illumination run (Semantic Recall per snapshot, each noun's best world, CLIP vs held-out SigLIP2 agreement against a shuffled control); no simulation, Colab `colab/library.ipynb` |
 | `scripts/gates.py` | Stage 0 gates: 0e (several questions per request), 0d (verify) |
 | `scripts/clipbench.py` | CLIP targeted-search bench: which search settings steer toward a text target (inheritance vs regrowth, mutation strength, sep-CMA-ES, local control); no API calls |
 | `scripts/bakeoff.py` | gate 0a: which VLM names the triggers (`ping`, `names`, `verify`, `rate`, `report`) |
