@@ -28,6 +28,8 @@ same snapshots (1,344, 6,464, 30,464). CLIP ViT-B/32, as the illumination's nove
   lineage uniformly, then one of its cells, instead of a cell uniformly. In word-map-s1 (--parents cell) seed 40 started
   with the most cells and snowballed to 96% of them, while the other lineages' children won cells twice as often per
   child; balancing tests whether the word cells' vocabulary gain survives without that collapse.
+- --init-seed (12-16): another draw of the 52 non-founder seeds (the 12 founders stay), for replicates from a
+  different start; asal_illum.py run takes the same option, so both methods start from the same new seeds.
 - --budget on a resume extends (or shortens) the run: a short run can be compared with the others at their 6,464
   snapshots, then resumed to 30,464 if worth it.
 - Goal switching (the Innovation Engine's mechanism, journal version: 17.9% of new champions): every replacement is
@@ -146,7 +148,7 @@ def run(a) -> None:
     else:
         like = json.loads((Path(a.like) / "state.json").read_text())
         settings = dict(like["settings"])
-        for k in ("size", "warmup", "render", "gap", "init", "sim_batch"):
+        for k in ("size", "warmup", "render", "gap", "init", "sim_batch", "init_seed"):
             if getattr(a, k) is not None:
                 settings[k] = getattr(a, k)
         if a.R is not None:
@@ -348,6 +350,8 @@ def main() -> None:
         r.add_argument(f"--{k}", type=int, default=None, help="override (offline dry runs only)")
     r.add_argument("--R", type=float, default=None, help="override (offline dry runs only)")
     r.add_argument("--sim-batch", type=int, default=None, help="worlds simulated together (e.g. 128 on an L4 or A100)")
+    r.add_argument("--init-seed", type=int, default=None, help="draw the 52 non-founder seeds with this seed instead of "
+                   "the like run's (12-16: a replicate from another start; the 12 founders stay)")
     g = sub.add_parser("progress")
     g.add_argument("--out", required=True)
     a = p.parse_args()

@@ -89,8 +89,32 @@ def test_lineage_parents(tmp_path=None):
     assert "Parents: lineage" in (out / "progress.md").read_text()
 
 
+def test_init_seed(tmp_path=None):
+    import argparse
+    import asal_illum as AI
+    tmp = Path(tmp_path or tempfile.mkdtemp())
+    like_run(tmp / "like")
+    st = json.loads((tmp / "like" / "state.json").read_text())
+    base = argparse.Namespace(**st["settings"], axes=[])
+    other = argparse.Namespace(**{**st["settings"], "init_seed": 9}, axes=[])
+    r0, r1 = AI.seed_rules(base), AI.seed_rules(other)
+    assert len(r0) == len(r1) == 16
+    same = [a.to_dict() == b.to_dict() for a, b in zip(r0, r1)]
+    assert all(same[:12]) and not any(same[12:])              # founders kept, the other draws changed
+    out = tmp / "wm-i9"
+    argv = sys.argv
+    try:
+        sys.argv = ["word_map.py", "run", "--out", str(out), "--like", str(tmp / "like"), "--clip", "fake",
+                    "--init-seed", "9", "--budget", "16"]
+        WM.main()
+    finally:
+        sys.argv = argv
+    assert json.loads((out / "state.json").read_text())["settings"]["init_seed"] == 9
+
+
 if __name__ == "__main__":
     test_vocabulary_and_score()
     test_run_and_resume()
     test_lineage_parents()
+    test_init_seed()
     print("ok")

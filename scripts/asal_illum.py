@@ -99,6 +99,8 @@ def eval_settings(like: Path, a) -> argparse.Namespace:
     for k in ("R", "init"):
         if getattr(a, k, None):
             setattr(ea, k, getattr(a, k))
+    if getattr(a, "init_seed", None) is not None:       # another draw of the 52 non-founder seeds (12-16 replicate)
+        ea.init_seed = a.init_seed
     return ea
 
 
@@ -781,6 +783,8 @@ def main() -> None:
         r.add_argument(f"--{k}", type=int, default=None, help="override (offline dry runs only)")
     r.add_argument("--R", type=float, default=None, help="override (offline dry runs only)")
     r.add_argument("--sim-batch", type=int, default=None, help="worlds simulated together (e.g. 128 on an L4 or A100)")
+    r.add_argument("--init-seed", type=int, default=None, help="draw the 52 non-founder seeds with this seed instead of "
+                   "the map's (12-16: a replicate from another start; the 12 founders stay)")
     t = sub.choices["atlas"]
     t.add_argument("--snap", default=None, help="snapshot name (default: the last)")
     t.add_argument("--grid", type=int, default=12)
