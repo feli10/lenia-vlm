@@ -33,6 +33,9 @@ search; SigLIP2 is.
 see which nouns come from structure and which from our palette: gbr / brg swap the colours (exact: MaCE draws channel c
 as colour c with one shared brightness scale), mass draws total mass in gray (see recolor). Default out <run>/vocab-<render>.
 
+--upto N (12-15): only the snapshots up to N simulations, so the dictionary and agreement are those of snapshot N; used
+to compare a short run with longer ones at the same budget. Default out <run>/vocab-upto<N>.
+
 Writes <out> (default <run>/vocab): report.md, vocab.json, sheet_clip.png and sheet_siglip2.png (the 40 nouns with the
 best match and their world, as Sam's Fig 2d), sheet_agreed.png (worlds both embedders name, with the shared noun).
 From papers: Semantic Recall and THINGS (Earle et al. 2026). Ours: the set comparison, the agreement test, the sheets.
@@ -223,13 +226,17 @@ def main() -> None:
     ap.add_argument("--draws", type=int, default=200)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--render", default="orig", choices=RENDERS, help="draw the worlds another way (see recolor)")
+    ap.add_argument("--upto", type=int, default=None, help="only snapshots up to this many simulations")
     a = ap.parse_args()
 
     run = Path(a.run)
-    out = Path(a.out) if a.out else run / ("vocab" if a.render == "orig" else f"vocab-{a.render}")
+    out = Path(a.out) if a.out else run / ("vocab" + ("" if a.render == "orig" else f"-{a.render}")
+                                           + ("" if a.upto is None else f"-upto{a.upto}"))
     out.mkdir(parents=True, exist_ok=True)
     nouns = read_nouns(Path(a.nouns))
     names = AI.snap_names(run)
+    if a.upto is not None:
+        names = [n for n in names if n == "unselected" or int(n) <= a.upto]
     if not names:
         raise SystemExit(f"{run}/snapshots has no pop_*.npz")
     sets = {n: AI.load_set(run, n) for n in names}

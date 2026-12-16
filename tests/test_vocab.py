@@ -72,6 +72,14 @@ def test_end_to_end(tmp_path=None):
         sys.argv = argv
     js2 = json.loads((run / "vocab-mass" / "vocab.json").read_text())
     assert js2["render"] == "mass" and js2["recall"] != js["recall"]
+    sys.argv = ["vocab_check.py", "--run", str(run), "--nouns", str(tmp_path / "n.txt"), "--fm", "fake", "--draws", "20",
+                "--upto", "1344"]
+    try:
+        VC.main()
+    finally:
+        sys.argv = argv
+    js3 = json.loads((run / "vocab-upto1344" / "vocab.json").read_text())
+    assert js3["sets"] == {"unselected": 12, "1344": 8} and js3["agreement"]["set"] == "1344"
 
 
 if __name__ == "__main__":

@@ -51,10 +51,7 @@ def test_run_and_resume(tmp_path=None):
         WM.main()
         st = json.loads((out / "state.json").read_text())
         assert st["sims"] == 24 and st["it"] == 2 and st["snaps"] == ["24"]
-        sys.argv = ["word_map.py", "run", "--out", str(out), "--budget", "32"]       # resume, extended
-        st0 = json.loads((out / "state.json").read_text())
-        st0["args"]["budget"] = 32
-        (out / "state.json").write_text(json.dumps(st0))
+        sys.argv = ["word_map.py", "run", "--out", str(out), "--budget", "32"]       # resume, extended by --budget
         WM.main()
     finally:
         sys.argv = argv
@@ -69,9 +66,31 @@ def test_run_and_resume(tmp_path=None):
     assert all(int(r["it"]) <= 2 for r in csv.DictReader(open(out / "log.csv")))
     rep = (out / "progress.md").read_text()
     assert "Goal switching" in rep and (out / "sheet_32.png").exists()
+    assert st["args"]["parents"] == "cell" and "lineages" in st["history"][-1]
+
+
+def test_lineage_parents(tmp_path=None):
+    tmp = Path(tmp_path or tempfile.mkdtemp())
+    like_run(tmp / "like")
+    out = tmp / "wm-lin"
+    argv = sys.argv
+    try:
+        sys.argv = ["word_map.py", "run", "--out", str(out), "--like", str(tmp / "like"), "--clip", "fake",
+                    "--parents", "lineage"]
+        WM.main()
+    finally:
+        sys.argv = argv
+    st = json.loads((out / "state.json").read_text())
+    assert st["args"]["parents"] == "lineage" and st["sims"] == 32
+    L = list(csv.DictReader(open(out / "log.csv")))
+    kids = [r for r in L if r["parent"]]
+    held = {r["root"] for r in L if r["it"] == "0"}
+    assert kids and {r["root"] for r in kids} <= held
+    assert "Parents: lineage" in (out / "progress.md").read_text()
 
 
 if __name__ == "__main__":
     test_vocabulary_and_score()
     test_run_and_resume()
+    test_lineage_parents()
     print("ok")

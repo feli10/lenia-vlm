@@ -105,6 +105,20 @@ def test_end_to_end(tmp_path=None):
     assert "| gbr | clip |" in col and "(orig 9)" in col
 
 
+def test_sample(tmp_path=None):
+    d = Path(tmp_path or tempfile.mkdtemp()) / "run"
+    fake_run(d)
+    argv = sys.argv
+    try:
+        sys.argv = ["word_verify.py", "build", "--run", str(d), "--out", str(d / "wc-s"), "--sample", "45"]
+        WV.main()
+    finally:
+        sys.argv = argv
+    meta = json.loads((d / "wc-s" / "questions.json").read_text())
+    real = [q for q in meta["questions"] if q["kind"] == "real"]
+    assert len(real) == 45 and len(meta["questions"]) == 90 and len(meta["human"]) == 40
+
+
 def test_recolor():
     rng = np.random.default_rng(0)
     t = rng.integers(0, 256, (3, 8, 8, 3), dtype=np.uint8)
@@ -120,6 +134,7 @@ def test_recolor():
 
 if __name__ == "__main__":
     test_plan()
+    test_sample()
     test_recolor()
     test_end_to_end()
     print("ok")

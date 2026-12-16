@@ -16,6 +16,9 @@ Jev can stand in for him.
   python3 scripts/word_verify.py report --run RUNS/asal-illum-s1          # (also printed after run) -> report.md
   Offline dry run: build, then run, with --out /tmp/wv-fake, and run with --judge fake.
 
+--sample N on build (12-15): ask about a random N of the set's worlds only (the matched-size comparisons use 256), and
+--vocab / --out to check another snapshot (vocab_check --upto writes <run>/vocab-upto<N>).
+
 Colour (12-14, Felix's question; ours): do the picks come from structure or from our palette? The same 512 questions on
 the same worlds drawn another way (vocab_check.recolor: gbr and brg swap the colours exactly, mass draws total mass in
 gray), each in its own judge cache and results-<render>.json:
@@ -140,9 +143,18 @@ def build(a) -> None:
         print(f"{qpath} exists: kept (Felix's answers refer to it); only the page is rebuilt. --force makes new "
               "questions.", file=sys.stderr)
     else:
-        vocab = json.loads((Path(a.vocab) if a.vocab else run / "vocab" / "vocab.json").read_text())
+        vpath = Path(a.vocab) if a.vocab else run / "vocab" / "vocab.json"
+        if not vpath.exists():
+            sys.exit(f"{vpath} not found: run vocab_check.py on this run first (Colab, colab/library.ipynb)")
+        vocab = json.loads(vpath.read_text())
         nfile = Path(a.nouns) if a.nouns else run / "things_concepts.tsv"
         nouns = read_nouns(nfile)
+        if a.sample:
+            for m in ("clip", "siglip2"):
+                W = vocab["dictionary"][m]["worlds"]
+                ks = list(W)
+                keep = sorted(np.random.default_rng(a.seed + 7).choice(len(ks), min(a.sample, len(ks)), replace=False))
+                vocab["dictionary"][m]["worlds"] = {ks[i]: W[ks[i]] for i in keep}
         qs = plan(vocab, nouns, a.seed)
         meta = {"set": vocab["agreement"]["set"], "seed": a.seed, "nouns_file": nfile.name, "n_nouns": len(nouns),
                 "agreed_worlds": [e["world"] for e in vocab["agreement"]["entries"]],
@@ -463,6 +475,7 @@ def main() -> None:
             s.add_argument("--nouns", help="default <run>/things_concepts.tsv")
             s.add_argument("--seed", type=int, default=0)
             s.add_argument("--force", action="store_true", help="make new questions (Felix's answers no longer match)")
+            s.add_argument("--sample", type=int, default=None, help="ask about a random N worlds only")
         if c == "run":
             s.add_argument("--judge", default="jev")
             s.add_argument("--max-usd", type=float, default=0.10)

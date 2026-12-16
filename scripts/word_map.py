@@ -24,6 +24,12 @@ same snapshots (1,344, 6,464, 30,464). CLIP ViT-B/32, as the illumination's nove
   occupied cell's elite (Innovation Engine / MAP-Elites), so a world holding many cells is drawn more often.
 - Score of world w for noun j: mean over palettes p in (orig, gbr, brg) of softmax_j(100 * cos(CLIP(w_p), CLIP(j)));
   100 is CLIP's own logit scale. The palettes are vocab_check.recolor's exact colour swaps (Felix's colour check, 12-14).
+- --parents lineage (12-15, ours; project doc "Word-cell MAP-Elites (Phase 2) - results"): draw a surviving seed
+  lineage uniformly, then one of its cells, instead of a cell uniformly. In word-map-s1 (--parents cell) seed 40 started
+  with the most cells and snowballed to 96% of them, while the other lineages' children won cells twice as often per
+  child; balancing tests whether the word cells' vocabulary gain survives without that collapse.
+- --budget on a resume extends (or shortens) the run: a short run can be compared with the others at their 6,464
+  snapshots, then resumed to 30,464 if worth it.
 - Goal switching (the Innovation Engine's mechanism, journal version: 17.9% of new champions): every replacement is
   logged with the child's parent and the cell's previous elite (wins.csv); a switch is a new elite whose parent was not
   that cell's elite. progress reports switches per cell and the share of new elites that were switches.
@@ -135,6 +141,8 @@ def run(a) -> None:
     if (out / "state.json").exists():
         st = json.loads((out / "state.json").read_text())
         print(f"resuming {out} at iteration {st['it']} ({st['sims']:,} simulations)", file=sys.stderr)
+        if a.budget is not None:                     # a resume may extend or shorten the run
+            st["args"]["budget"] = a.budget
     else:
         like = json.loads((Path(a.like) / "state.json").read_text())
         settings = dict(like["settings"])
@@ -146,7 +154,8 @@ def run(a) -> None:
         st = {"args": {"clip": a.clip, "children": a.children or like["args"]["children"],
                        "budget": a.budget or like["args"]["budget"],
                        "snapshots": a.snapshots or like["args"]["snapshots"], "temp": a.temp,
-                       "nouns": str(a.nouns or Path(a.like) / "things_concepts.tsv"), "save_every": a.save_every},
+                       "nouns": str(a.nouns or Path(a.like) / "things_concepts.tsv"), "save_every": a.save_every,
+                       "parents": a.parents},
               "settings": settings, "like": str(a.like), "it": 0, "sims": 0, "history": [], "snaps": []}
     ea = argparse.Namespace(**st["settings"], axes=[])
     if a.sim_batch:
@@ -177,9 +186,17 @@ def run(a) -> None:
             cands = [(f"s{i:03d}", r, None, None, i) for i, r in enumerate(AI.seed_rules(ea))]
         else:
             occ = [j for j in range(V) if A["cell"][j]]
+            by_root = {}
+            for j in occ:
+                by_root.setdefault(members[A["cell"][j]]["root"], []).append(j)
+            roots = sorted(by_root)
             cands = []
             for n in range(C):
-                j = occ[int(rng.integers(len(occ)))]
+                if st["args"].get("parents", "cell") == "lineage":
+                    pool = by_root[roots[int(rng.integers(len(roots)))]]
+                    j = pool[int(rng.integers(len(pool)))]
+                else:
+                    j = occ[int(rng.integers(len(occ)))]
                 p = A["cell"][j]
                 cands.append((f"m{it:04d}_{n:02d}", AI.child_of(Rule.from_dict(members[p]["rule"]), rng, ea.mut_scale),
                               p, words[j], members[p]["root"]))
@@ -220,7 +237,12 @@ def run(a) -> None:
                 mf.write(json.dumps(members[cid]) + "\n")
         st["sims"] += len(cands)
         filled = [j for j in range(V) if A["cell"][j]]
-        h = {"it": it, "sims": st["sims"], "cells": len(filled), "worlds": len(held),
+        rc = {}
+        for j in filled:
+            r = members[A["cell"][j]]["root"]
+            rc[r] = rc.get(r, 0) + 1
+        h = {"it": it, "sims": st["sims"], "cells": len(filled), "worlds": len(held), "lineages": len(rc),
+             "top_lineage_share": round(max(rc.values()) / len(filled), 3) if rc else None,
              "mean_score": round(float(A["score"][filled].mean()), 5) if filled else None,
              "replaced": n_rep, "switches": n_sw, "first": n_first, "grid_noise": len(cands) - len(ok),
              "sec": round(time.time() - t0, 1)}
@@ -258,12 +280,15 @@ def progress(a) -> None:
          f"Settings from {st['like']}; {len(words)} cells ({sum(catch)} catch-all); {st['args']['children']} children per "
          f"iteration; {st['sims']:,} of {st['args']['budget']:,} simulations; snapshots {', '.join(st['snaps'])}.\n",
          "Score = CLIP's softmax probability of the noun among all cells, averaged over three palettes.\n",
-         "| iteration | simulations | cells held | distinct worlds | mean score | replaced | switches |",
-         "|---|---|---|---|---|---|---|"]
+         f"Parents: {st['args'].get('parents', 'cell')} (cell = a uniformly drawn occupied cell; lineage = a uniformly drawn "
+         "seed lineage, then one of its cells).\n",
+         "| iteration | simulations | cells held | distinct worlds | mean score | replaced | switches | seed lineages "
+         "| largest lineage's share of cells |",
+         "|---|---|---|---|---|---|---|---|---|"]
     step = max(1, len(H) // 25)
     for h in H[::step] + ([H[-1]] if H and (len(H) - 1) % step else []):
         L.append(f"| {h['it']} | {h['sims']:,} | {h['cells']} | {h['worlds']} | {h['mean_score']} | {h['replaced']} | "
-                 f"{h['switches']} |")
+                 f"{h['switches']} | {h.get('lineages', '')} | {h.get('top_lineage_share', '')} |")
     if (out / "wins.csv").exists():
         W = list(csv.DictReader(open(out / "wins.csv", newline="")))
         kinds = {k: sum(r["kind"] == k for r in W) for k in ("seed", "first", "refine", "switch")}
@@ -316,6 +341,9 @@ def main() -> None:
     r.add_argument("--snapshots", default=None)
     r.add_argument("--temp", type=float, default=TEMP)
     r.add_argument("--save-every", type=int, default=10, help="iterations between saves of the archive")
+    r.add_argument("--parents", default="cell", choices=["cell", "lineage"],
+                   help="cell: a uniformly drawn occupied cell (Innovation Engine); lineage: a uniformly drawn seed "
+                        "lineage, then one of its cells (12-15)")
     for k in ("size", "warmup", "render", "gap", "init"):
         r.add_argument(f"--{k}", type=int, default=None, help="override (offline dry runs only)")
     r.add_argument("--R", type=float, default=None, help="override (offline dry runs only)")
