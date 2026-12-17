@@ -525,6 +525,25 @@ WORD_PICK_NOUN = "It looks most like: {noun}."
 WORD_PICK_NONE = "None of these: it does not clearly look like any of the listed things."
 
 
+# Word namer (12-17, scripts/word_grow.py, Phase 3 of the word library; ours): the VLM names what 16 final frames look
+# like, and each new name becomes a cell of the word map. Naming only (no words for things not yet seen). Same picture
+# as the search's CLIP sees (the final frame, original colours, 224 px); the colours are explained, not banned. No example
+# names: any example primes the namer toward it.
+WORD_NAMER_N = 16
+WORD_NAMER = "word_namer_v1"
+GEN.setdefault(WORD_NAMER, {
+    "system": _GEN_SYSTEM + " We are building a dictionary of the familiar things these worlds can look like.",
+    "user": ("Images 1-16 each show the final state of a different world, seen from above at one moment. People sometimes "
+             "see familiar things in these worlds: an animal, a plant, an object, a body part or a shape. For each "
+             "image, give the name a person would give it at a glance: a short noun or noun phrase (at most three "
+             "words: one noun, or a noun with a word or two that narrows it), as specific as still fits. Name its shape "
+             "and structure, not its colours: the colours only mark the world's three channels and are arbitrary. Write "
+             "\"none\" if the image does not clearly look like a familiar thing, or if its name, or a rewording of it, "
+             "is already in the dictionary below.\n\nNames already in the dictionary:\n{vocab}\n\n"
+             "Return {\"t1\": ..., \"t2\": ..., ..., \"t16\": ...}: one name or \"none\" for each image, in image order."),
+    "fields": [f"t{i}" for i in range(1, WORD_NAMER_N + 1)]})
+
+
 # ---------- lookup ----------
 
 def get_prompt(prompt_id: str) -> dict[str, str]:

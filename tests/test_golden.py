@@ -67,6 +67,8 @@ def compute() -> dict:
     out["menu/cells_count"] = _h([CELLS_COUNT, CELLS_COUNT_OPTIONS])
     from lenia.prompts import REPLICATE
     out["prompt/replicate"] = _h(get_prompt(REPLICATE))
+    from lenia.prompts import WORD_NAMER
+    out["gen/word_namer"] = _h(GEN[WORD_NAMER])
     out["menu/session_match"] = _h(SESSION_MATCH)                 # multiple-choice texts key the cache too
     out["menu/steer_groups"] = _h(STEER)
     out["menu/none"] = NONE
@@ -151,7 +153,8 @@ EXPECTED = {
     "gen/pair_judge": "534bf3e5ae85743d",                          # added 2026-11-06 (judge test: Gemini on Felix's pairs)
     "prompt/cells_more": "92eeeaf6cd6693ca",                       # added 2026-12-10 (count_judge: which shows more cells)
     "menu/cells_count": "b00466b111ce959f",                        # added 2026-12-10 (count_judge: how many cells)
-    "prompt/replicate": "234d57a62f43139e"                         # added 2026-12-10 (asal_target --objective jev)
+    "prompt/replicate": "234d57a62f43139e",                         # added 2026-12-10 (asal_target --objective jev)
+    "gen/word_namer": "d69f4f58465ce67a"                            # added 2026-12-17 (word_grow: the VLM names worlds)
 }   # recorded 2026-10-28 (cleanup); prompts, founders, mutate, simulate unchanged from before it; menus and interest added before the prompt move
 
 
