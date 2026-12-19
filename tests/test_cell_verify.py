@@ -52,6 +52,15 @@ def test_build_run_report(tmp_path=None):
     (out / "felix.json").write_text(json.dumps([{"id": i, "pick": byid[i]["word"], "note": ""} for i in meta["human"]]))
     call(CV, ["report", "--out", str(out)])
     assert "the gate" in (out / "report.md").read_text()
+    hard = tmp / "cc-hard"                               # hard distractors, plus another snapshot of F (budget test)
+    call(CV, ["build", "--out", str(hard), "--set", "96", "--nouns", str(tmp / "like" / "things_concepts.tsv"), "--fm",
+              "fake", "--pool", "24", "--distractors", "hard", "--run", f"G:4:{tmp / 'g'}", "--run", f"F:4:{tmp / 'f'}",
+              "--run", f"F30:4:{tmp / 'f'}@96"])
+    hq = json.loads((hard / "questions.json").read_text())
+    assert hq["distractors"] == "hard" and {r["label"] for r in hq["runs"]} == {"G4", "F4", "F304"}
+    assert all(len(set(x.lower() for x in q["menu"])) == 4 for q in hq["questions"])
+    call(CV, ["run", "--out", str(hard), "--judge", "fake"])
+    assert "F304 vs F4" in (hard / "report.md").read_text()
 
 
 if __name__ == "__main__":

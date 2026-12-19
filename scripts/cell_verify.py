@@ -20,6 +20,11 @@ names, 10 THINGS-word cells, 10 controls), which says whether Jev can judge the 
   python scripts/cell_verify.py report --out RUNS/cellcheck-6464          # -> report.md (also printed after run)
   Offline dry run: build with --fm fake, run with --judge fake.
 
+--distractors hard (12-19, after the first check; ours): the menu's other three nouns are the THINGS nouns the held-out
+SigLIP2 ranks highest for the cell's own world (minus the word's 10 nearest nouns in SigLIP2's text space, so a
+near-synonym never competes), so the word must be the world's best reading, not just a reading. A run spec may name
+another snapshot, PATH@SET: F30:4:RUNS/word-map-s1@30464 is the budget test (the same fixed map at 5x the simulations).
+
 Details (ours unless noted):
 - Cells: each run's snapshots/cells_<set>.json and pop_<set>.npz (word_map.py, word_grow.py run and after), minus
   word_map's catch-all words. A word counts as THINGS if it is a THINGS noun (case ignored).
@@ -56,9 +61,11 @@ HUMAN = {"G": 10, "H": 10, "things": 10, "control": 10}
 GATE = 0.70
 
 
-def parse_run(s: str) -> tuple:
+def parse_run(s: str, default_set) -> tuple:
+    """ARM:START:PATH, optionally PATH@SET for another snapshot than --set (e.g. F30:4:RUNS/word-map-s1@30464)."""
     arm, start, path = s.split(":", 2)
-    return arm, start, Path(path)
+    path, _, snap = path.partition("@")
+    return arm, start, Path(path), int(snap or default_set)
 
 
 def up(t) -> np.ndarray:
@@ -78,10 +85,10 @@ def build(a) -> None:
     catch = {w.lower() for w in WM.CATCH_ALL}
     runs, items, tiles = [], [], {}
     for spec in a.run:
-        arm, start, path = parse_run(spec)
+        arm, start, path, snap = parse_run(spec, a.set)
         lab = f"{arm}{start}"
-        cells = json.loads((path / "snapshots" / f"cells_{a.set}.json").read_text())
-        s = AI.load_set(path, str(a.set))
+        cells = json.loads((path / "snapshots" / f"cells_{snap}.json").read_text())
+        s = AI.load_set(path, str(snap))
         T = dict(zip(s["ids"], s["tiles"]))
         n = 0
         for w, c in cells.items():
@@ -91,7 +98,7 @@ def build(a) -> None:
             items.append({"run": lab, "arm": arm, "start": start, "word": w, "world": f"{lab}|{c['world']}",
                           "score": c["score"], "things": w.lower() in tlow})
             n += 1
-        runs.append({"arm": arm, "start": start, "label": lab, "path": str(path), "cells": n})
+        runs.append({"arm": arm, "start": start, "label": lab, "path": str(path), "set": snap, "cells": n})
         print(f"{lab}: {n} cells on {len({i['world'] for i in items if i['run'] == lab})} worlds ({path})", file=sys.stderr)
     src = [r["label"] for r in runs if r["arm"] != "H"]
     per = a.pool // max(1, len(src))
@@ -104,15 +111,31 @@ def build(a) -> None:
     clip_t = E["clip"].texts(things)
     clip_n = E["clip"].texts(new) if new else np.zeros((0, clip_t.shape[1]))
     vec = {w.lower(): v for w, v in zip(things + new, np.concatenate([clip_t, clip_n]))}
+    S = E["siglip2"]
+    allk = sorted(tiles)
+    I = S.images([tiles[x] for x in allk])
+    st = S.texts(things)
+    sn = S.texts(new) if new else np.zeros((0, st.shape[1]))
+    svec = {w.lower(): v for w, v in zip(things + new, np.concatenate([st, sn]))}
+    pos = {x: n for n, x in enumerate(allk)}
     qs = []
     for k, it in enumerate(items):
-        sim = clip_t @ vec[it["word"].lower()]
-        ban = {things[j].lower() for j in np.argsort(-sim)[:NEAR + 1]} | {it["word"].lower()}
         menu = [it["word"]]
-        while len(menu) < N_MENU:
-            x = things[int(rng.integers(len(things)))]
-            if x.lower() not in ban and x not in menu:
-                menu.append(x)
+        if a.distractors == "hard":           # the world's own best other readings, by held-out SigLIP2
+            ban = {things[j].lower() for j in np.argsort(-(st @ svec[it["word"].lower()]))[:NEAR + 1]}
+            ban |= {it["word"].lower()}
+            for j in np.argsort(-(I[pos[it["world"]]] @ st.T)):
+                if len(menu) == N_MENU:
+                    break
+                if things[j].lower() not in ban and things[j] not in menu:
+                    menu.append(things[j])
+        else:                                  # random THINGS nouns (the first check, 12-18)
+            sim = clip_t @ vec[it["word"].lower()]
+            ban = {things[j].lower() for j in np.argsort(-sim)[:NEAR + 1]} | {it["word"].lower()}
+            while len(menu) < N_MENU:
+                x = things[int(rng.integers(len(things)))]
+                if x.lower() not in ban and x not in menu:
+                    menu.append(x)
         ctrl = pool[int(rng.integers(len(pool)))]
         while ctrl == it["world"] and len(pool) > 1:
             ctrl = pool[int(rng.integers(len(pool)))]
@@ -122,20 +145,15 @@ def build(a) -> None:
                        "order": order, **{x: it[x] for x in ("run", "arm", "start", "word", "things", "score")},
                        "world": it["world"]})
     keys = sorted({q["picture"] for q in qs})
-    S = E["siglip2"]
-    I = S.images([tiles[x] for x in keys])
-    st = S.texts(things)
-    sn = S.texts(new) if new else np.zeros((0, st.shape[1]))
-    svec = {w.lower(): v for w, v in zip(things + new, np.concatenate([st, sn]))}
     Sth = I @ st.T
-    pos = {x: n for n, x in enumerate(keys)}
     for q in qs:
         r = pos[q["picture"]]
         s_w = float(I[r] @ svec[q["word"].lower()])
         q["siglip_rank"] = int((Sth[r] > s_w + 1e-7).sum())
         q["siglip_top5"] = q["siglip_rank"] < 5
     human = human_sample(qs, rng)
-    meta = {"set": a.set, "seed": a.seed, "nouns": str(a.nouns), "runs": runs, "pool": pool, "human": human,
+    meta = {"set": a.set, "seed": a.seed, "distractors": a.distractors, "nouns": str(a.nouns), "runs": runs,
+            "pool": pool, "human": human,
             "questions": qs}
     (out / "questions.json").write_text(json.dumps(meta, indent=1))
     AI.save_npz(out / "tiles.npz", keys=np.array(keys), tiles=np.stack([tiles[x] for x in keys]))
@@ -148,7 +166,7 @@ def human_sample(qs: list, rng) -> list:
     """Felix's ids: real questions on G's non-THINGS words, on H's words, on THINGS words of F or L; controls."""
     groups = {"G": [q for q in qs if q["kind"] == "real" and q["arm"] == "G" and not q["things"]],
               "H": [q for q in qs if q["kind"] == "real" and q["arm"] == "H"],
-              "things": [q for q in qs if q["kind"] == "real" and q["arm"] in ("F", "L") and q["things"]],
+              "things": [q for q in qs if q["kind"] == "real" and q["arm"][0] in ("F", "L") and q["things"]],
               "control": [q for q in qs if q["kind"] == "control"]}
     ids, used = [], set()
     for g, n in HUMAN.items():
@@ -263,7 +281,7 @@ def report(a) -> None:
         L += ["", "## Comparisons (difference in excess; X beats Y: same sign from every start and the pooled 95% "
               "interval excludes 0)", "", "| X vs Y | " + " | ".join(f"start {s}" for s in starts) + " | pooled | verdict |",
               "|---|" + "---|" * (len(starts) + 2)]
-        for x, y in (("G", "L"), ("G", "H"), ("G", "F"), ("L", "F"), ("H", "F")):
+        for x, y in (("G", "L"), ("G", "H"), ("G", "F"), ("L", "F"), ("H", "F"), ("F30", "F")):
             if x not in arms or y not in arms:
                 continue
             per, signs, pooled = [], [], np.zeros(N_DRAWS)
@@ -282,6 +300,23 @@ def report(a) -> None:
             same = len(signs) > 1 and len(set(signs)) == 1 and signs[0] != 0
             verdict = (f"{x} beats {y}" if same and lo > 0 else f"{y} beats {x}" if same and hi < 0 else "no difference")
             L.append(f"| {x} vs {y} | " + " | ".join(per) + f" | {pd:+.0f} ({lo:+.0f} to {hi:+.0f}) | {verdict} |")
+        L += ["", "Paired on the words both runs hold, same start (excess per word; 95% bootstrap over words): the "
+              "fair test of focus (L vs F) and of budget (F30 vs F).", ""]
+        for x, y in (("G", "F"), ("L", "F"), ("H", "F"), ("F30", "F")):
+            for s in starts:
+                cx = {c["word"]: c for c in cells.values() if c["run"] == f"{x}{s}" and c.get("real") is not None
+                      and c.get("control") is not None}
+                cy = {c["word"]: c for c in cells.values() if c["run"] == f"{y}{s}" and c.get("real") is not None
+                      and c.get("control") is not None}
+                ws = sorted(set(cx) & set(cy))
+                if not ws:
+                    continue
+                dx = np.array([cx[w]["real"] - cx[w]["control"] for w in ws], float)
+                dy = np.array([cy[w]["real"] - cy[w]["control"] for w in ws], float)
+                d = dx - dy
+                bs = [d[rng.integers(len(d), size=len(d))].mean() for _ in range(N_DRAWS)]
+                L.append(f"- {x}{s} vs {y}{s}, {len(ws)} shared words: {dx.mean():.2f} vs {dy.mean():.2f}, difference "
+                         f"{d.mean():+.2f} ({np.percentile(bs, 2.5):+.2f} to {np.percentile(bs, 97.5):+.2f})")
         ver = sorted((c for c in cells.values() if c["arm"] == "G" and c.get("real") and not c["things"]),
                      key=lambda c: c["run"])
         L += ["", f"## G's verified words outside THINGS ({len(ver)})", "",
@@ -301,7 +336,7 @@ def report(a) -> None:
               "|---|---|---|---|---|"]
         groups = {"VLM words (G outside THINGS, H): the gate": lambda q: q["kind"] == "real" and
                   (q["arm"] == "H" or (q["arm"] == "G" and not q["things"])),
-                  "THINGS words (F, L)": lambda q: q["kind"] == "real" and q["arm"] in ("F", "L"),
+                  "THINGS words (F, L)": lambda q: q["kind"] == "real" and q["arm"][0] in ("F", "L"),
                   "controls": lambda q: q["kind"] == "control", "all": lambda q: True}
         for g, f in groups.items():
             ids = [i for i in fx if i in byid and f(byid[i]) and top.get(i) is not None]
@@ -333,6 +368,9 @@ def main() -> None:
     b.add_argument("--fm", default="real", choices=["real", "fake"])
     b.add_argument("--device", default=None)
     b.add_argument("--force", action="store_true")
+    b.add_argument("--distractors", default="random", choices=["random", "hard"],
+                   help="random THINGS nouns (12-18), or hard: the 3 THINGS nouns SigLIP2 ranks highest for the cell's "
+                        "own world, minus the word's 10 nearest nouns (12-19)")
     r = sub.add_parser("run")
     r.add_argument("--out", required=True)
     r.add_argument("--judge", default="jev")
