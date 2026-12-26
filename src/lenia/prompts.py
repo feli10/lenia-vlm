@@ -544,6 +544,23 @@ GEN.setdefault(WORD_NAMER, {
     "fields": [f"t{i}" for i in range(1, WORD_NAMER_N + 1)]})
 
 
+# Word duel (12-25, scripts/word_judge.py; ours): which of two worlds looks more like a word? Asked of Jev inside the search
+# (a challenger against the holder of the word's cell), and of Luna and Felix on the result. WORD_PICK's framing, two
+# single final frames. One prompt per word; the id hashes the text.
+WORD_DUEL_TEXT = ("You are shown two pictures of simulated worlds from a continuous cellular automaton, a kind of artificial "
+                  "life: coloured patterns on a flat surface, seen from above, at one moment. The two pictures are {A} and "
+                  "{B}. People sometimes see familiar things in these worlds. Which picture looks more like this: {noun}? "
+                  "Judge only by how it looks, as a person glancing at it would: its shape and structure, not its colours.")
+
+
+def word_duel_prompt(noun: str) -> str:
+    import hashlib
+    text = WORD_DUEL_TEXT.replace("{noun}", noun)
+    pid = "word_duel_" + hashlib.sha1(text.encode()).hexdigest()[:12]
+    PROMPTS.setdefault(pid, {"instructions": text, "first": "{A} looks more like it.", "second": "{B} looks more like it."})
+    return pid
+
+
 # ---------- lookup ----------
 
 def get_prompt(prompt_id: str) -> dict[str, str]:
