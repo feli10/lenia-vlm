@@ -1,20 +1,32 @@
 """Breeding by taste (12-26, ours; step 2 of the project doc "Crowd of tastes - design", after the personalities in Sam's
 Picbreeder paper, arXiv 2605.23908). An agent has one short taste (lenia.prompts.TASTES). It starts from a world and breeds: Jev
-says how likely this person would be to choose each child, and the child it likes best becomes the next parent. Nothing is thrown out.
+says how likely this person would be to choose each child, and the child it likes best becomes the next parent. At the end of its
+session it publishes the child it liked best.
 
   python scripts/taste_search.py run --out RUNS/taste-pilot --like RUNS/asal-illum-s1 --starts s044,s048 --backend auto     # pilot
   python scripts/taste_search.py cards --out RUNS/taste-pilot            # Felix's blind page; no calls. Before `report`
   python scripts/taste_search.py report --out RUNS/taste-pilot --answers "Breeding cards: 1L 2R ..."                        # no calls
-  python scripts/taste_search.py run --out RUNS/crowd-s4 --like RUNS/asal-illum-s1 --sessions 100 --arm crowd               # step 2
+  python scripts/taste_search.py run --out RUNS/crowd-s4 --like RUNS/asal-illum-s1 --sessions 100 --arm crowd --max-usd 0.9 # step 2
+  python scripts/taste_search.py compare --out RUNS/crowd-compare-s4 --run crowd=RUNS/crowd-s4 --run one=RUNS/crowd-one-s4 \\
+      --run none=RUNS/crowd-none-s4 --asal RUNS/asal-illum-s1            # Felix's blind sheets and the numbers; DINOv2, no calls
+  python scripts/taste_search.py verdict --out RUNS/crowd-compare-s4 --answers "Sheets: 1LR 2RR ..."
+      (too close to call: `compare --draw 2` into a second folder, then `verdict --out SECOND --also FIRST --answers ...`)
   Offline dry run: python3 tests/test_taste_search.py (fake judge, 64 px worlds).
 
 Two ways to run
   --starts    PILOT. Every taste of --tastes breeds from every start, and all agents are offered the same children as long as they
               have the same parent. So what differs between two agents from one start can only come from their choices.
-  --sessions  SEARCH. Sessions run --at-once at a time. Each agent sees --show random worlds of everything made so far (the 64 seeds
-              at first) and starts from the one it likes best. --arm crowd: a different taste per session; one: every agent has the
-              single taste prompts.TASTE_ONE; none: starts and parents are picked at random, no judge.
+  --sessions  SEARCH. Sessions run --at-once at a time. Each agent sees --show random worlds of the archive (the seeds and every world
+              published so far) and starts from the one it likes best. --arm crowd: a different taste per session; one: every agent
+              has the single taste prompts.TASTE_ONE; none: starts, parents and the published world (one of the last litter) are
+              picked at random, no judge.
 Both: 8 generations of 8 children.
+
+What goes into the archive (changed 12-26 before the first search): one world per session, as in Picbreeder and in Sam's paper. The
+design's first version put all 64 children in ("nothing is thrown out"). Then after one round 9 in 10 worlds on offer descend from
+the first 10 starts, and most are children nobody chose: in a simulation with random picks only 12 of the 62 seed families were left
+after 100 sessions, against 40 with one world per session. All arms would have looked alike for that reason alone. An arm's result
+is what it publishes: 100 worlds.
 
 Breeding rule: not the design's first version ("keep the best child or the parent", mutation 3.0). Our own October runs had shown
 that it stalls: children of a well-liked world scored no better than children of the start, so nothing beat the parent again
@@ -40,13 +52,27 @@ Pilot marks (ours, set before the run)
   the litters first, siblings may be too alike or too random to choose from.
 The children's average answer per generation is reported too: it is not inflated by choosing, so it shows whether breeding builds up.
 
+Search marks (ours, set before the runs). A crowd that is only varied proves little: random picking is varied too. So it must beat each
+other arm where that arm is weak, and not lose clearly where it is strong. Felix, blind, 30 pairs of sheets per comparison, nine
+looping worlds a sheet, two forced choices per pair: which sheet is more varied, which has more worlds you'd keep.
+  against one taste   more varied on at least 21 of 30 (chance 15; odds of 2.1%), and worth keeping on at least 10 (not clearly worse)
+  against no taste    worth keeping on at least 21 of 30, and more varied on at least 10
+16 to 20 where 21 is hoped for is TOO CLOSE TO CALL, not a fail: at a true preference of 60%, 30 pairs reach 21 only 18% of the time.
+Then 30 more pairs with new sheets (--draw 2), and 39 of all 60 are needed. Both steps together pass a crowd that is no better 3% of
+the time, one that is preferred 65% of the time 60%, and 70% of the time 86%.
+Each arm is on the left in exactly half the pairs of its comparison (earlier sessions had strong side leans).
+The odds treat pairs as independent; each world is on 2 to 6 sheets, so they are a bit optimistic. And it is one run per arm: a pass
+is a reason to repeat from another start, not yet a finding about crowds. Beside them, numbers no arm was choosing by: seed families, DINOv2 variety of the published worlds (last moment, 224 px), and how much they change (Felix has leaned
+to livelier worlds before).
+
 Pilot tastes: chosen by rule from step 1, before breeding anything: "breaks into many pieces" and "settles" (events Jev's answers
 matched with Felix's), plus the eight tastes about looks whose rankings agreed least with each other. Left out: tastes that depend on
 the crop (14, 15, 44), or that Felix or an earlier check found loose (21, 34, 97, 98), or that no world fitted (best answer < 0.6).
 
 Writes <out>: state.json (settings), steps/rRR_gG.json (worlds with their rules, every answer, every choice; a step counts once this
 file exists, so a stopped run resumes at the last whole generation), frames/ (the five moments), films/ (25 moments of
-every chosen child, and of a pilot's starts), ask_cache.sqlite.
+every chosen child, and of a pilot's starts), ask_cache.sqlite. After every round taste_audit.py, written apart from this script, works
+out every decision again from those files; the run stops if one broke a rule.
 """
 from __future__ import annotations
 
@@ -59,6 +85,7 @@ import sys
 import time
 import zlib
 from functools import lru_cache
+from math import comb
 from pathlib import Path
 
 import numpy as np
@@ -67,11 +94,12 @@ from PIL import Image, ImageDraw, ImageFont
 import asal_illum as AI
 import change_read as CR
 import taste_read as TR
+from taste_audit import audit
 from lenia import backend, seeds
 from lenia.config import REPO_ROOT, load
 from lenia.judge import JEV_USD_PER_TOKEN, AskQuery, BudgetError, Judge, load_env
 from lenia.mace import mutate, texture
-from lenia.prompts import TASTE_ABOUT, TASTE_ASK, TASTE_ONE, TASTE_VIEWS, TASTES
+from lenia.prompts import TASTE_ABOUT, TASTE_ABOUT_ONE, TASTE_ASK, TASTE_ONE, TASTE_VIEWS, TASTES
 from lenia.sim import Rule
 
 PILOT = [4, 11, 28, 29, 42, 47, 51, 88, 91, 94]
@@ -195,6 +223,19 @@ class Run:
         """The world on the session's path with the highest answer (the first of equals)."""
         return max(self.sessions[n]["path"], key=lambda x: -1 if x["p"] is None else x["p"])
 
+    def published(self, n: int):
+        """What a finished session adds to the archive: its favourite child, or without a judge the last one picked. None if it never
+        had a usable child."""
+        kids = [x for x in self.sessions[n]["path"][1:] if x["world"] != self.sessions[n]["path"][0]["world"]]
+        if len(self.sessions[n]["path"]) < self.a["gens"] + 1 or not kids:
+            return None
+        return kids[-1]["world"] if self.a["arm"] == "none" else max(kids, key=lambda x: -1 if x["p"] is None else x["p"])["world"]
+
+    def archive(self) -> list:
+        """The seeds and everything published, in order, without grid noise."""
+        ids = [i for i, w in self.world.items() if w["parent"] is None] + [self.published(n) for n in sorted(self.sessions)]
+        return [i for i in dict.fromkeys(ids) if i and not self.world[i]["noise"]]
+
 
 def make_judge(name: str, cache: Path, max_usd: float, config=None) -> Judge:
     cfg = load(config)
@@ -206,8 +247,8 @@ def make_judge(name: str, cache: Path, max_usd: float, config=None) -> Judge:
 
 def ask(judge: Judge, wants: dict, pics: dict, desc: str) -> dict:
     """wants: {world: [tastes]} -> {(world, taste): P(this person would choose it)}; a failed request leaves its answers out."""
-    about = TASTE_ABOUT.replace("{VIEW}", TASTE_VIEWS["plain"])
     ids = [w for w in wants if wants[w]]
+    about = (TASTE_ABOUT_ONE if any(ONE in wants[w] for w in ids) else TASTE_ABOUT).replace("{VIEW}", TASTE_VIEWS["plain"])
     qs = [AskQuery(pics[w], about, {f"t{t}": {"type": "noul", "instructions": TASTE_ASK.replace("{T}", text_of(t))} for t in wants[w]})
           for w in ids]
     return {(w, int(k[1:])): p for w, r in zip(ids, judge.ask_many(qs, desc) if qs else []) if r for k, p in r.items()}
@@ -278,6 +319,13 @@ def run(a) -> None:
             print(f"round {r + 1} of {len(rounds)}, generation {gen} of {g['gens']}: {len(s['worlds'])} worlds grown "
                   f"({sum(w['noise'] for w in s['worlds'])} grid noise), {len(R.world):,} in all, judge ${s['spent_usd']:.3f}, "
                   f"{s['sec']:.0f} s{f', {miss} ANSWERS MISSING' if miss else ''}", file=sys.stderr, flush=True)
+        broken = [f"{rule}: {what}" for rule, ok, what in audit(out) if not ok]     # after every round, from the saved files alone
+        if broken:
+            sys.exit("STOPPED: the saved run breaks its own rules. Show this to Claude.\n  " + "\n  ".join(broken))
+        if r + 1 == a.rounds and r + 1 < len(rounds):
+            print(f"Paused after round {r + 1} of {len(rounds)}, as asked: every rule held, ${judge.cache.total_cost():.3f}. The same command without "
+                  "--rounds goes on from here.")
+            return
     if g["starts"] and not (out / "check.json").exists():
         second_reading(R, judge)
     print(f"Finished: {len(R.world):,} worlds, ${judge.cache.total_cost():.3f}. Nothing about the choices is printed, so that the cards "
@@ -311,7 +359,7 @@ def first(R: Run, judge, r: int, gen: int, group: list, seed_rule: dict) -> tupl
     if g["starts"] and any(w["noise"] for w in worlds):
         sys.exit(f"a start is grid noise under this run's rule: {[w['id'] for w in worlds if w['noise']]}")
     here = {w["id"]: w for w in worlds}
-    pool = [i for i, w in {**R.world, **here}.items() if not w["noise"]]
+    pool = R.archive() or [i for i, w in here.items() if not w["noise"]]
     options = {}
     for n, t, s in group:
         rng = np.random.default_rng([g["seed"], 53, n])
@@ -512,6 +560,178 @@ def report(a) -> None:
     print("\n".join(L))
 
 
+# ---------- comparing searches ----------
+
+SHEET, PAIRS, ARMS = 9, 30, {"crowd": "100 tastes", "one": "one taste", "none": "no taste"}
+
+
+def needed(n: int) -> int:
+    """Fewest of n picks that guessing reaches at most 2.5% of the time: 21 of 30, 39 of 60."""
+    return next(k for k in range(n + 1) if sum(comb(n, j) for j in range(k, n + 1)) / 2 ** n <= 0.025)
+
+
+def compare(a) -> None:
+    from lenia.embed import Embedder
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    if (out / "sheets_key.json").exists() and not a.force:
+        sys.exit("sheets_key.json exists (Felix's answers refer to it); --force makes new sheets")
+    runs = {}
+    for x in a.run:
+        name, path = x.split("=", 1)
+        runs[name] = Run(Path(path))
+        if name not in ARMS or runs[name].a["arm"] != name or runs[name].a["starts"]:
+            sys.exit(f"{path} is not a search with --arm {name}")
+        if len(runs[name].steps) != len(plan(runs[name].a)) * (runs[name].a["gens"] + 1) and not a.practice:
+            sys.exit(f"{path} is not finished: {len(runs[name].steps)} generations so far. Run it again, it resumes")
+    if "crowd" not in runs or len(runs) < 2:
+        sys.exit("--run crowd=... and at least one of --run one=..., --run none=...")
+    same = {json.dumps([R.a[k] for k in ("sessions", "gens", "children", "show", "at_once", "seed")] + [vars(R.ea)], sort_keys=True) for R in runs.values()}
+    if len(same) > 1:
+        sys.exit("the runs differ in more than their arm")
+    pub = {k: [w for w in dict.fromkeys(R.published(n) for n in sorted(R.sessions)) if w] for k, R in runs.items()}
+    film = lambda k, w: np.load(runs[k].out / "films" / f"{w}.npz")["film"]        # noqa: E731
+
+    def change(f: np.ndarray) -> float:                               # between moments 300 steps apart, as a share of all brightness
+        x = f[MOMENTS].astype(float).sum(1)
+        return float(np.abs(np.diff(x, axis=0)).mean() / max(x.mean(), 1e-9))
+
+    # numbers no arm chose by
+    X = {k: [AI.final_img(film(k, w)[-1].astype(np.float32)) for w in pub[k]] for k in runs}
+    if a.asal:
+        s = AI.load_set(Path(a.asal), a.asal_set)
+        pick_ = np.random.default_rng(7).permutation(len(s["tiles"]))[:len(pub["crowd"])]
+        X["asal"] = [np.asarray(s["tiles"][i]) for i in pick_]
+    E = Embedder(a.embed)
+    Z = {k: E([Image.fromarray(t) for t in v]) for k, v in X.items()}
+    Z = {k: z / np.maximum(np.linalg.norm(z, axis=1, keepdims=True), 1e-9) for k, z in Z.items()}
+    spread = lambda z: float((1 - z @ z.T).sum() / (len(z) * (len(z) - 1)))        # noqa: E731
+    rng, m, num = np.random.default_rng(0), min(int(0.9 * min(map(len, Z.values()))), 90), {}
+    for k, z in Z.items():
+        row = {"worlds": len(z), "spread": round(spread(z), 4), "vendi": round(AI.sub_stat(AI.vendi, z, m, rng, 200)[0], 2)}
+        if k in runs:
+            c = np.unique([runs[k].world[w]["root"] for w in pub[k]], return_counts=True)[1]
+            R = runs[k]
+            depth = {}
+            for n in sorted(R.sessions):
+                depth[R.published(n)] = depth.get(R.sessions[n]["path"][0]["world"], 0) + 1
+            row.update(families=len(c), biggest_family=round(float(c.max() / c.sum()), 3), sessions_deep=round(float(np.mean(list(depth.values()))), 2),
+                       change=round(float(np.median([change(film(k, w)) for w in pub[k]])), 3),
+                       grid_noise=sum(w["noise"] for w in R.world.values()), simulated=len(R.world), spent_usd=R.steps[-1]["spent_usd"])
+        if k != "crowd":                                              # shuffled labels: is the crowd's spread above this one's by more than luck?
+            both, n1, d = np.concatenate([Z["crowd"], z]), len(Z["crowd"]), spread(Z["crowd"]) - spread(z)
+            null = []
+            for _ in range(2000):
+                q = rng.permutation(len(both))
+                null.append(spread(both[q[:n1]]) - spread(both[q[n1:]]))
+            row["crowd_minus_this"], row["p_two_sided"] = round(d, 4), round((1 + sum(abs(x) >= abs(d) for x in null)) / 2001, 4)
+        num[k] = row
+    (out / "numbers.json").write_text(json.dumps(num, indent=1))
+
+    # the blind sheets
+    rng = np.random.default_rng([20261227, a.draw])
+
+    def draw(k: str) -> list:                                         # disjoint sheets from one shuffle, then another shuffle, ...
+        s_ = []
+        while len(s_) < PAIRS:
+            q = [pub[k][i] for i in rng.permutation(len(pub[k]))]
+            s_ += [q[i:i + SHEET] for i in range(0, len(q) - SHEET + 1, SHEET)]
+        return s_[:PAIRS]
+    if min(map(len, pub.values())) < SHEET:
+        sys.exit(f"an arm published fewer than {SHEET} different worlds: {({k: len(v) for k, v in pub.items()})}")
+    deck = [(o, x, y) for o in runs if o != "crowd" for x, y in zip(draw("crowd"), draw(o))]
+    left = [bool(q) for o in runs if o != "crowd" for q in rng.permutation([i % 2 for i in range(PAIRS)])]     # half and half in each comparison
+    mix = rng.permutation(len(deck))
+    deck, left = [deck[i] for i in mix], [left[i] for i in mix]
+    ids = sorted({("crowd", w) for _, x, _ in deck for w in x} | {(o, w) for o, _, y in deck for w in y})
+    use = {ids[i]: k for k, i in enumerate(rng.permutation(len(ids)))}      # numbers that don't give the arm away
+    key = [{"pair": i + 1, "against": o, "crowd": "L" if l else "R", "worlds": {"crowd": x, o: y}} for i, ((o, x, y), l) in enumerate(zip(deck, left))]
+    (out / "sheets_key.json").write_text(json.dumps(key, indent=1))
+    D = []
+    for (o, x, y), l in zip(deck, left):
+        c, z = [use["crowd", w] for w in x], [use[o, w] for w in y]
+        D.append([c, z] if l else [z, c])
+    (out / "sheets.html").write_text(SHEETS_PAGE.replace("/*PAIRS*/", json.dumps(D)).replace("/*STORE*/", json.dumps(f"sheets-{out.name}")).replace(
+        "/*LOOPS*/", json.dumps({k: loop(film(*i), runs[i[0]].world[i[1]]["crop"], 132) for i, k in use.items()})))
+    if a.practice:
+        print(f"Practice worked: {len(key)} pairs of sheets from {({k: len(v) for k, v in pub.items()})} worlds. Not for rating.")
+        return
+    print(f"{len(key)} pairs of sheets. Open {out / 'sheets.html'}; don't open the other files or run `verdict` before they are done.")
+
+
+def verdict(a) -> None:
+    out = Path(a.out)
+    num = json.loads((out / "numbers.json").read_text())
+    f = out / "answers.json"
+    if a.answers:
+        key = json.loads((out / "sheets_key.json").read_text())
+        got = {x[:-2]: x[-2:] for x in a.answers.split(":")[-1].split()}
+        if set(got) != {str(k["pair"]) for k in key} or not set("".join(got.values())) <= set("LR"):
+            sys.exit(f"expected the page's line with {len(key)} answers (1LR 2RR ...), got {len(got)}: paste it whole. Nothing is shown before that.")
+        f.write_text(json.dumps(got))
+    if not f.exists():
+        sys.exit("give Felix's line with --answers first")
+    ks = []                                                           # (against, crowd's side, answer to each question)
+    for d in [out, *map(Path, a.also or [])]:
+        got = json.loads((d / "answers.json").read_text())
+        ks += [(k["against"], k["crowd"], got[str(k["pair"])]) for k in json.loads((d / "sheets_key.json").read_text())]
+    L = [f"# A crowd of tastes against the other arms ({out.name})", "", "## Felix, blind", "",
+         "How often he chose the crowd's sheet. Two marks per comparison: win where the other arm should be weak, don't lose clearly where it is strong.", "",
+         "| crowd against | more varied | more worth keeping | marks |", "|---|---|---|---|"]
+    met, close = [], False
+    for o, win in (("one", 0), ("none", 1)):
+        q = [k for k in ks if k[0] == o]
+        if q:
+            n, hi = len(q), needed(len(q))
+            lo, c = n - hi + 1, [sum(k[2][i] == k[1] for k in q) for i in (0, 1)]
+            said = "met" if c[win] >= hi else "too close to call" if c[win] > n / 2 else "not met"
+            close |= said == "too close to call"
+            met += [said == "met", c[1 - win] >= lo]
+            cell = [f"{c[i]} of {n} " + (f"(hoped for {hi})" if i == win else f"(at least {lo})") for i in (0, 1)]
+            L.append(f"| {ARMS[o]} | {cell[0]} | {cell[1]} | win: {said}; no clear loss: {'met' if met[-1] else 'not met'} |")
+    L += ["", f"**{sum(met)} of {len(met)} marks met.** One run per arm: a pass is a reason to repeat from another start."]
+    if close:
+        L.append("Too close to call is not a fail: rate 30 more pairs (`compare --draw 2`)." if len(ks) <= 2 * PAIRS else "Still too close to call after the extra pairs.")
+    L += ["", "He chose the left sheet " + " and ".join(f"{sum(k[2][i] == 'L' for k in ks)} of {len(ks)} times ({w})" for i, w in ((0, "more varied"), (1, "worth keeping")))
+          + ". The crowd was on the left in half of each comparison, so a side lean can't favour it.", "",
+          "## Numbers no arm chose by", "", "Variety of the published worlds in DINOv2: average distance between two of them, and the Vendi score (about how many "
+          "different worlds there are). p: shuffled labels, crowd against this arm. Change: how different moments 300 steps apart are (middle world).", "",
+          "| arm | published | distance | Vendi | p | seed families | biggest family | sessions deep | change | simulated | Jev |", "|" + "---|" * 11]
+    for k, r in num.items():
+        g = lambda x: r.get(x, "–")        # noqa: E731
+        L.append(f"| {ARMS.get(k, 'ASAL illumination, same budget and seeds')} | {r['worlds']} | {r['spread']} | {r['vendi']} | {g('p_two_sided')} | {g('families')} | "
+                 f"{g('biggest_family')} | {g('sessions_deep')} | {g('change')} | {g('simulated')} | {('$%.2f' % r['spent_usd']) if 'spent_usd' in r else '–'} |")
+    (out / "verdict.md").write_text("\n".join(L) + "\n")
+    print("\n".join(L))
+
+
+SHEETS_PAGE = """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Two sheets of worlds</title>
+<style>body{font:17px/1.45 system-ui,sans-serif;max-width:960px;margin:0 auto;padding:16px;background:#fff;color:#111}
+h1{font-size:17px;font-weight:600;margin:0}.p{display:flex;gap:28px;margin:12px 0}.s{flex:1;display:grid;grid-template-columns:repeat(3,1fr);gap:4px}
+.s img{width:100%;aspect-ratio:1;display:block;background:#000;border-radius:4px}.q{display:grid;grid-template-columns:1fr auto auto;gap:10px;align-items:center;padding:8px 12px;border:2px solid transparent;border-radius:10px}
+.q.now{border-color:#1560bd}.q button,.n button{padding:8px 20px;font:inherit;border:2px solid #bbb;border-radius:8px;background:#fff;color:#111;cursor:pointer}
+.q button.on{border-color:#1560bd;background:#e8f1fc}.n{margin:10px 0}#o{width:100%;box-sizing:border-box;font:15px monospace}
+@media(prefers-color-scheme:dark){body{background:#181818;color:#eee}.q button,.n button{background:#222;color:#eee;border-color:#555}.q button.on{background:#16304d}}</style>
+<h1 id="c"></h1><div>Two sheets of nine worlds. Let the loops play once, then answer both questions. If it's close, go with your first feeling.</div>
+<div class="p"><div class="s" id="a"></div><div class="s" id="b"></div></div>
+<div class="q" id="q0"><span>Which sheet is <b>more varied</b>: more different things on it?</span><button data-v="L">Left (1)</button><button data-v="R">Right (2)</button></div>
+<div class="q" id="q1"><span>Which sheet has <b>more worlds you'd keep</b>?</span><button data-v="L">Left (1)</button><button data-v="R">Right (2)</button></div>
+<div class="n"><button id="k">Back</button></div>
+<div id="d" hidden><p>Done. Copy this and paste it in the chat:</p><textarea id="o" rows="5" readonly></textarea><button id="cp">Copy</button></div>
+<script>
+const D=/*PAIRS*/,W=/*LOOPS*/,S=/*STORE*/,$=i=>document.getElementById(i);let i=0,R=D.map(()=>["",""]);
+try{const s=JSON.parse(localStorage.getItem(S)||"null");if(s&&s.length===D.length){R=s;i=R.findIndex(r=>!r[0]||!r[1]);if(i<0)i=D.length-1}}catch(e){}
+const now=()=>!R[i][0]?0:!R[i][1]?1:-1;
+function marks(){for(const q of [0,1]){$("q"+q).classList.toggle("now",now()===q);for(const b of $("q"+q).querySelectorAll("button"))b.classList.toggle("on",R[i][q]===b.dataset.v)}
+const f=R.every(r=>r[0]&&r[1]);$("d").hidden=!f;if(f)$("o").value="Sheets: "+R.map((r,j)=>(j+1)+r[0]+r[1]).join(" ")}
+function show(){$("c").textContent="Pair "+(i+1)+" of "+D.length;for(const [q,j] of [["a",0],["b",1]])$(q).innerHTML=D[i][j].map((w,k)=>'<img alt="world '+(k+1)+'" src="data:image/webp;base64,'+W[w]+'">').join("");marks()}
+function set(q,v){if(q<0)return;R[i][q]=v;try{localStorage.setItem(S,JSON.stringify(R))}catch(e){}if(R[i][0]&&R[i][1]&&q===1&&i<D.length-1){i++;show()}else marks()}
+for(const q of [0,1])for(const b of $("q"+q).querySelectorAll("button"))b.onclick=()=>set(q,b.dataset.v);
+$("k").onclick=()=>{if(i){i--;R[i]=["",""];show()}};$("cp").onclick=()=>{$("o").select();document.execCommand("copy")};
+addEventListener("keydown",e=>{if(e.key==="1")set(now(),"L");if(e.key==="2")set(now(),"R")});show();
+</script>"""
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -526,6 +746,7 @@ def main() -> None:
     r.add_argument("--children", type=int, default=CHILDREN)
     r.add_argument("--show", type=int, default=SHOW, help="search: worlds an agent chooses its start from")
     r.add_argument("--at-once", type=int, default=AT_ONCE, help="search: sessions run together")
+    r.add_argument("--rounds", type=int, default=None, help="search: pause after this many rounds; the run is the same, and goes on when run again")
     r.add_argument("--seed", type=int, default=1)
     r.add_argument("--judge", default="jev", choices=["jev", "fake"])
     r.add_argument("--max-usd", type=float, default=0.3, help="hard cap on this run's Jev spend, across resumes (a search needs about 0.8)")
@@ -542,8 +763,21 @@ def main() -> None:
     q = sub.add_parser("report")
     q.add_argument("--out", required=True)
     q.add_argument("--answers", default=None, help='the line from the cards page, e.g. "Breeding cards: 1L 2R 3? ..."')
+    m = sub.add_parser("compare")
+    m.add_argument("--out", required=True)
+    m.add_argument("--run", action="append", required=True, help="ARM=folder, for crowd and one or none")
+    m.add_argument("--asal", default=None, help="an ASAL illumination run with the same seeds, for the numbers only")
+    m.add_argument("--asal-set", default="6464", help="its snapshot with the same number of simulations")
+    m.add_argument("--embed", default="dinov2_vits14", help="fake for dry runs")
+    m.add_argument("--practice", action="store_true", help="on unfinished runs, only to see that this step works")
+    m.add_argument("--draw", type=int, default=1, help="2: other sheets of the same worlds, for 30 more pairs per comparison")
+    m.add_argument("--force", action="store_true")
+    v = sub.add_parser("verdict")
+    v.add_argument("--out", required=True)
+    v.add_argument("--answers", default=None, help='the line from the sheets page, e.g. "Sheets: 1LR 2RR ..."')
+    v.add_argument("--also", action="append", default=None, help="an earlier comparison of the same runs, to count together")
     a = p.parse_args()
-    {"run": run, "cards": cards, "report": report}[a.cmd](a)
+    {"run": run, "cards": cards, "report": report, "compare": compare, "verdict": verdict}[a.cmd](a)
 
 
 if __name__ == "__main__":

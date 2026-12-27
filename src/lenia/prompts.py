@@ -768,6 +768,8 @@ TASTES = {
 }
 # The `one` arm of scripts/taste_search.py: every agent has this taste (the criterion of the earlier searches, worded as a taste).
 TASTE_ONE = "I like worlds that are interesting as artificial life: rich structure or behavior, more like something alive."
+# TASTE_ABOUT tells the judge not to go by what is interesting in general, which would contradict that taste: the same text without it.
+TASTE_ABOUT_ONE = TASTE_ABOUT.replace("Judge only by that taste, not by what is good or interesting in general.", "Judge only by that taste.")
 TASTE_OPPOSITES = [(1, 5), (10, 11), (12, 13), (14, 15), (16, 17), (20, 21), (22, 23), (34, 35), (42, 44), (47, 48), (50, 51), (52, 53),
                    (54, 55), (57, 58), (59, 60), (66, 67), (101, 102), (105, 106), (107, 108), (109, 110)]
 

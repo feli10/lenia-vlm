@@ -8,6 +8,7 @@ picture, so the picture is sent and billed once.
   python scripts/taste_read.py ask --judge fake --out /tmp/tr-fake     # offline dry run
   python scripts/taste_read.py cards              # Felix's page of blind cards; no calls. Do these before `report`
   python scripts/taste_read.py report             # no calls; uses labels.json (his cards) if it is there
+  python scripts/taste_read.py one                # Jev, about 1 cent: can the single taste of taste_search.py's `one` arm be used? (one())
 
 Worlds (runs/taste-read/key.json): the 40 films Felix labelled for change_ask.py, 18 more drawn at random (seed 20261229) from the
 regrown worlds nobody had judged, and the 2 spinners of change_read.py. 40 others are kept unused (`later`) to confirm on.
@@ -46,7 +47,8 @@ from PIL import Image
 import change_read as CR
 from lenia.config import REPO_ROOT, load
 from lenia.judge import JEV_USD_PER_TOKEN, AskQuery, Judge, load_env
-from lenia.prompts import (TASTE_ABOUT, TASTE_ASK, TASTE_CLOSE, TASTE_CLOSE_OPTIONS, TASTE_OPPOSITES, TASTE_VIEWS, TASTES)
+from lenia.prompts import (TASTE_ABOUT, TASTE_ABOUT_ONE, TASTE_ASK, TASTE_CLOSE, TASTE_CLOSE_OPTIONS, TASTE_ONE, TASTE_OPPOSITES, TASTE_VIEWS,
+                           TASTES)
 
 ROOT = REPO_ROOT / "runs" / "taste-read"
 FILMS_LABELS = REPO_ROOT / "runs" / "change-read" / "new40" / "labels.json"
@@ -331,16 +333,72 @@ def report(a) -> None:
     print("\n".join(L))
 
 
+def one(a) -> None:
+    """The `one` arm of taste_search.py gives every agent the taste TASTE_ONE ("interesting as artificial life"). It was never read in step 1. If
+    Jev can't use it, that arm picks at random in disguise and beating it means nothing. Same 60 worlds, plain and mirrored, 120 requests.
+    Marks (ours, before the run): it ranks the worlds alike both times (>= 0.8; the 100 tastes: 0.67 to 0.98), and shown the same 8 random
+    worlds twice it picks the same one at least as often as the lower quarter of the 100 tastes do."""
+    out = Path(a.out)
+    d = np.load(ROOT / "films.npz")
+    key = json.loads((ROOT / "key.json").read_text())["worlds"]
+    about = TASTE_ABOUT_ONE.replace("{VIEW}", TASTE_VIEWS["plain"])
+    q = {"t0": {"type": "noul", "instructions": TASTE_ASK.replace("{T}", TASTE_ONE)}}
+    qs = []
+    for film, w in zip(d["plain"], key):
+        t = np.stack([tile(f, w["crop"]) for f in film])
+        qs += [AskQuery(CR.strip(x, d["digits"], [0, 1, 2, 3, 4]), about, q) for x in (t, t[:, :, ::-1])]
+    usd = 7.5e-5                                                     # measured in step 1: one question about one picture
+    print(f"{len(qs)} requests, estimated ${len(qs) * usd:.3f} on Jev (cap --max-usd {min(a.max_usd, 0.05)})", file=sys.stderr)
+    if a.dry_run:
+        print(json.dumps({"about": about, "question": q["t0"]}, indent=1))
+        return
+    out.mkdir(parents=True, exist_ok=True)
+    cfg = load(a.config)
+    load_env(REPO_ROOT / ".env")
+    judge = Judge(a.judge, {**cfg["judges"]["defaults"], **cfg["judges"][a.judge], "est_cost_per_call_usd": usd * (a.judge != "fake"),
+                            "max_run_usd": min(a.max_usd, 0.05)}, out / "one_cache.sqlite", yes=True)
+    r = judge.ask_many(qs, "one taste")
+    if any(x is None for x in r):
+        sys.exit(f"{sum(x is None for x in r)} requests failed: run the same command again, the others are cached")
+    p = np.array([x["t0"] for x in r]).reshape(-1, 2).T
+    (out / "one.json").write_text(json.dumps({"judge": a.judge, "model": judge.model, "spent_usd": judge.cache.total_cost(), "taste": TASTE_ONE,
+                                              "about": about, "answers": p.tolist()}))
+    rng = np.random.default_rng(0)
+    litters = [rng.choice(len(key), 8, replace=False) for _ in range(2000)]
+
+    def again(x, y) -> float:
+        """How often the best of 8 is the same world both times (equals: a random one)."""
+        jit = rng.random((2, len(x))) * 1e-6
+        return float(np.mean([(x[i] + jit[0][i]).argmax() == (y[i] + jit[1][i]).argmax() for i in litters]))
+    L = [f"# Can Jev use the single taste? ({judge.model}, ${judge.cache.total_cost():.4f})", "", f"\"{TASTE_ONE}\"", "",
+         f"- Ranks the 60 worlds alike both times: {rho(p[0], p[1]):.2f} (needed: 0.8).",
+         f"- Picks the same one of 8 worlds twice: {again(p[0], p[1]):.2f} (chance 0.12)."]
+    if (Path(ROOT) / "results.json").exists():
+        P = table(ROOT)[3]
+        rep = np.array([again(P["main1"][t], P["main2"][t]) for t in IDS])
+        m = p.mean(0)
+        near = sorted(((rho(m, (P["main1"][t] + P["main2"][t]) / 2), t) for t in IDS), reverse=True)
+        L += [f"  The 100 tastes: lower quarter {np.percentile(rep, 25):.2f}, middle {np.median(rep):.2f}. Needed: {np.percentile(rep, 25):.2f}.",
+              f"- Answers: {m.min():.2f} to {m.max():.2f}, spread {m.std():.2f} (the 100 tastes, middle: "
+              f"{np.median([((P['main1'][t] + P['main2'][t]) / 2).std() for t in IDS]):.2f}).",
+              "- Most like: " + "; ".join(f"{TASTES[t]} ({x:+.2f})" for x, t in near[:4]),
+              "- Least like: " + "; ".join(f"{TASTES[t]} ({x:+.2f})" for x, t in near[-3:])]
+        ok = rho(p[0], p[1]) >= 0.8 and again(p[0], p[1]) >= np.percentile(rep, 25)
+        L += ["", "**" + ("Usable: go on with the `one` arm." if ok else "Not good enough: reword the single taste before running the `one` arm.") + "**"]
+    (out / "one.md").write_text("\n".join(L) + "\n")
+    print("\n".join(L))
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("cmd", choices=["ask", "cards", "report"])
+    p.add_argument("cmd", choices=["ask", "cards", "report", "one"])
     p.add_argument("--out", default=str(ROOT))
     p.add_argument("--judge", default="jev")
     p.add_argument("--config", default=None)
     p.add_argument("--max-usd", type=float, default=0.25)
     p.add_argument("--dry-run", action="store_true")
     a = p.parse_args()
-    {"ask": ask, "cards": cards, "report": report}[a.cmd](a)
+    {"ask": ask, "cards": cards, "report": report, "one": one}[a.cmd](a)
 
 
 if __name__ == "__main__":
