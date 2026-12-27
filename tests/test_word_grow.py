@@ -31,12 +31,15 @@ DRY = ["--clip", "fake", "--vlm", "fake", "--size", "64", "--R", "5", "--warmup"
 
 
 def main_with(argv: list) -> None:
-    old = sys.argv
+    """word_grow.py with these arguments. Arm H shows 8 worlds a call here, not 16: a tiny word map holds about 17, and
+    a rounding difference between platforms can take it below 16 (Colab, 12-25)."""
+    old, show = sys.argv, WG.SHOW
     try:
         sys.argv = ["word_grow.py"] + argv
+        WG.SHOW = 8 if argv[0] == "after" else show
         WG.main()
     finally:
-        sys.argv = old
+        sys.argv, WG.SHOW = old, show
 
 
 def test_score_matches_word_map(tmp_path=None):

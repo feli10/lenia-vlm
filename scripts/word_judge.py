@@ -391,26 +391,32 @@ def report(a) -> None:
     byid = {p["id"]: p for p in P}
     starts = [s["start"] for s in M["starts"]]
     win = lambda d: 1.0 if d > 0 else 0.0 if d < 0 else 0.5        # noqa: E731
+    missing = {}
     V = {"CLIP (steered both runs)": {p["id"]: win(p["clip_J"] - p["clip_F"]) for p in P},
          "SigLIP2 (held out)": {p["id"]: win(p["siglip_J"] - p["siglip_F"]) for p in P}}
     for j, lab in (("jev", "Jev (steered the judged run)"), ("luna", "Luna (held out)"), ("fake", "fake")):
         f = out / f"answers-{j}.json"
         if f.exists():
             V[lab] = {i: win(x - 0.5) for i, x in json.loads(f.read_text())["p_J"].items() if x is not None}
+            if len(V[lab]) < len(P):
+                missing[lab] = len(P) - len(V[lab])
     rng = np.random.default_rng(0)
     L = [f"# Judged word map vs the CLIP-only word map: set {M['set']}, {len(P)} pairs", "",
          "Each pair: one word, its holder in the judged run (J) and in word_map's run from the same start (F). \"Which looks more "
          "like <word>?\" Shares are of pairs won by J; 0.5 = no difference (95% bootstrap over words).", "",
          "| start | words in play | same picture in both | pairs |", "|---|---|---|---|"]
     L += [f"| {s['start']} | {s['in_play']} | {s['same_picture']} | {s['pairs']} |" for s in M["starts"]]
-    L += ["", "| who prefers J | " + " | ".join(f"start {s}" for s in starts) + " | pooled |", "|---|" + "---|" * (len(starts) + 1)]
+    L += ["", "| who prefers J | pairs answered | " + " | ".join(f"start {s}" for s in starts) + " | pooled |",
+          "|---|---|" + "---|" * (len(starts) + 1)]
     stat = {}
     for lab, d in V.items():
         per = {s: np.array([x for i, x in d.items() if byid[i]["start"] == s]) for s in starts}
         cells = [share(per[s], rng) if len(per[s]) else None for s in starts]
         pool = share(np.array(list(d.values())), rng)
         stat[lab] = (cells, pool)
-        L.append(f"| {lab} | " + " | ".join("–" if c is None else f"{c[0]:.2f} ({c[1]:.2f} to {c[2]:.2f})" for c in cells + [pool]) + " |")
+        L.append(f"| {lab} | {len(d)} | " + " | ".join("–" if c is None else f"{c[0]:.2f} ({c[1]:.2f} to {c[2]:.2f})" for c in cells + [pool]) + " |")
+    L += [f"\n**{lab}: {n} of {len(P)} pairs have no answer (failed calls).** Re-run its `ask` command: answers so far are "
+          "cached, only the failed calls are repeated." for lab, n in missing.items()]
     p_f = None
     fp = out / "felix.json"
     if fp.exists():

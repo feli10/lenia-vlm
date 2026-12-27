@@ -99,6 +99,16 @@ class ChoiceQuery:
     sample: int = 0
 
 
+@dataclass
+class AskQuery:
+    """Any number of questions about ONE picture in one request (12-26): the state (picture and `about`) is sent and
+    billed once, each question adds only its own text, and Jev answers each on its own. Jev only."""
+    image: np.ndarray      # (H, W, 3) uint8, named `world` in the questions
+    about: str             # shared explanation of the picture, named `about`
+    questions: dict        # id -> {"type": "noul", "instructions"} (yes/no) or {"type": "choice", "instructions", "criteria"}
+    sample: int = 0
+
+
 def load_env(path) -> None:
     """Put KEY=value lines from a .env file into os.environ (existing variables win). Values are not echoed."""
     try:
@@ -446,6 +456,64 @@ class Judge:
         tot = sum(probs.values())
         probs = {o: probs.get(o, 0.0) / tot for o in crit}
         return Verdict(1.0, "first", json.dumps({"probs": probs, "choice": ans.get("choice")}), cost_of(data),
+                       snapshot=data.get("model"))
+
+    # -- many questions about one picture (12-26)
+    def ask_many(self, queries: list, desc: str = "ask") -> list:
+        """queries: [AskQuery]. Returns, per query, {question id: P(yes) for a noul, {option: P} for a choice}, or None if
+        the request failed. One cache row per request, under a key kind of its own."""
+        keys = [hashlib.sha256(json.dumps({"backend": self.backend, "model": self.model, "kind": "ask", "about": q.about,
+                                           "questions": list(q.questions.items()), "img": image_hash(q.image),
+                                           "sample": q.sample}, sort_keys=True).encode()).hexdigest() for q in queries]
+        out = [self.cache.get(k) for k in keys]
+        todo = [i for i, v in enumerate(out) if v is None]
+        est = len(todo) * float(self.cfg.get("est_cost_per_call_usd", 0))
+        self.log(f"[{desc}] {len(queries)} requests: {len(queries) - len(todo)} cached, {len(todo)} new (est. ${est:.3f})")
+        self._check_cap(len(todo), est, desc)
+        if todo and self.backend not in ("jev", "fake"):
+            raise ValueError("ask_many is only written for Jev")
+        if todo and self.backend == "jev" and not self._key_value():
+            raise FatalAPIError(f"{KEY_ENV[self.backend]} is not set (put it in .env)")
+        res = {}
+        with ThreadPoolExecutor(max_workers=1 if self.backend == "fake" else int(self.cfg.get("max_workers", 8))) as ex:
+            futs = {ex.submit(self._ask, queries[i], keys[i]): i for i in todo}
+            for n, fut in enumerate(as_completed(futs), 1):
+                i, v = futs[fut], fut.result()
+                if v.ok:
+                    self.cache.put(keys[i], v, self.model, "ask")
+                elif n <= 3:
+                    self.log(f"[{desc}] failed request: {v.raw[:300]}")
+                self._note(v, desc)
+                res[i] = v
+        self._all_failed(list(res.values()), desc)
+        final = [res.get(i, v) for i, v in enumerate(out)]
+        return [json.loads(v.raw) if v.ok else None for v in final]
+
+    def _ask(self, q: "AskQuery", key: str) -> "Verdict":
+        if self.backend == "fake":
+            rng = random.Random(key)
+            ans = {}
+            for k, x in q.questions.items():
+                w = {o: rng.random() for o in x.get("criteria", {})}
+                ans[k] = rng.random() if x["type"] == "noul" else {o: p / sum(w.values()) for o, p in w.items()}
+            return Verdict(1.0, "first", json.dumps(ans), 0.0)
+        rid = str(uuid.UUID(hex=image_hash(q.image).ljust(32, "0")))
+        body = {"model": self.model, "state": {"about": q.about, "world": rid},
+                "assets": {rid: {"type": "image", "format": "png", "data_base64": png_b64(q.image)}}, "questions": q.questions}
+        data = self._post(JEV_URL, body, {"Authorization": f"Bearer {self._key_value()}", "TypeSafe-Danger-Zone-Images": "true"})
+        if "_error" in data:
+            return Verdict(None, None, data["_error"])
+        got, ans = data.get("answers") or {}, {}
+        for k, x in q.questions.items():
+            a = got.get(k) or {}
+            if x["type"] == "noul" and isinstance(a.get("noul"), (int, float)):
+                ans[k] = float(a["noul"])
+            elif x["type"] == "choice" and sum(float(v or 0) for v in (a.get("probabilities") or {}).values()) > 0:
+                t = sum(float(v or 0) for v in a["probabilities"].values())
+                ans[k] = {o: float(a["probabilities"].get(o) or 0) / t for o in x["criteria"]}
+            else:
+                return Verdict(None, None, f"no usable answer to {k}: {json.dumps(data)[:1500]}")
+        return Verdict(1.0, "first", json.dumps(ans), float((data.get("usage") or {}).get("input_tokens") or 0) * JEV_USD_PER_TOKEN,
                        snapshot=data.get("model"))
 
     # -- internals

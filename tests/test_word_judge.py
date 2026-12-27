@@ -77,6 +77,11 @@ def test_word_judge(tmp_path=None):
     call(WJ, ["ask", "--out", out, "--judge", "fake"])
     ans = json.loads((out / "answers-fake.json").read_text())
     (out / "answers-luna.json").write_text(json.dumps({"p_J": {i: 0.9 for i in ans["p_J"]}}))
+    call(WJ, ["report", "--out", out])
+    assert "have no answer" not in (out / "report.md").read_text()
+    (out / "answers-luna.json").write_text(json.dumps({"p_J": {i: None if k == 0 else 0.9 for k, i in enumerate(ans["p_J"])}}))
+    call(WJ, ["report", "--out", out])                                                    # a failed call is reported
+    assert f"1 of {len(M['pairs'])} pairs have no answer" in (out / "report.md").read_text()
     by = {p["id"]: p for p in M["pairs"]}
     pick = lambda i, who: "left" if by[i]["left"] == who else "right"                    # noqa: E731
     for who, verdict in (("J", "The judge in the loop helps."), ("F", "Not shown")):

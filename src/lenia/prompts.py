@@ -561,6 +561,217 @@ def word_duel_prompt(noun: str) -> str:
     return pid
 
 
+# Change reader (12-26, scripts/change_read.py; ours; Felix's idea of a decision model naming the change between
+# keyframes): several moments of ONE world in time order, one menu of changes. {N} is filled by the script, {W} by the
+# judge. CHANGE_LAST is the control: the same menu from the last moment alone.
+_CHANGE_WORLD = ("one simulated world from a continuous cellular automaton, a kind of artificial life: coloured patterns on "
+                 "a flat surface, seen from above")
+CHANGE_READ = ("You are shown moments from a film of " + _CHANGE_WORLD + ". The picture is {W}. It shows {N} moments in time "
+               "order, from left to right: moment 1 is the earliest and moment {N} is the latest. Which of the listed "
+               "changes best describes what happens from moment 1 to moment {N}? Judge how the shapes change over time, not "
+               "how any single moment looks.")
+CHANGE_LAST = ("You are shown the last moment from a film of " + _CHANGE_WORLD + ". The picture is {W}. It shows only that last "
+               "moment. Which of the listed changes most likely happened during the film, ending in this moment?")
+CHANGE_OPTIONS = {
+    "breaks": "One body breaks apart into separate pieces, or pieces break off it.",
+    "joins": "Separate pieces join together into one body.",
+    "opens": "A hole or gap opens up in a body.",
+    "closes": "A hole or gap in a body closes or fills in.",
+    "extends": "Arms, tails or tendrils grow out of a body.",
+    "retracts": "Arms, tails or tendrils pull back into a body.",
+    "grows": "A body gets larger overall.",
+    "shrinks": "A body gets smaller overall.",
+    "turns": "A body, or a part inside it, rotates.",
+    "churns": "The parts keep rearranging, while the overall shape and size stay about the same.",
+    "still": "Almost nothing changes.",
+    "none": "None of these describes it."}
+# Other menus for the same question (12-26, change_read.py menus). "felix": his choices (no holes; other and unsure added);
+# "reworded": the same with churns and still reworded, the two that failed on still films; "short": all that is needed to
+# replace the hand-made body counter.
+_CHANGE_FELIX = {**{k: v for k, v in CHANGE_OPTIONS.items() if k not in ("opens", "closes", "none")},
+                 "other": "Something else happens that none of the other choices describes.",
+                 "unsure": "Unsure: it can't be told from these moments."}
+CHANGE_MENUS = {
+    "felix": _CHANGE_FELIX,
+    "reworded": {**_CHANGE_FELIX,
+                 "churns": "The parts keep swapping places or reshuffling, so the pattern inside looks different each time.",
+                 "still": "The first and last moments look nearly the same."},
+    "short": {"breaks": CHANGE_OPTIONS["breaks"], "joins": CHANGE_OPTIONS["joins"],
+              "neither": "Neither: nothing breaks apart and nothing joins together.",
+              "unsure": _CHANGE_FELIX["unsure"]}}
+
+# One yes/no question per behavior (12-26, change_read.py ask), all in one request with the picture sent once. Picking one
+# answer from a menu hid what Jev saw (still films ranked highest on "still" yet never picked it). `about` and `world` are
+# the fields of the shared state; Felix ticks the same list on the labelling page.
+CHANGE_ABOUT = ("`world` is a picture showing {N} moments from a film of " + _CHANGE_WORLD + ", in time order from left to right: "
+                "moment 1 is the earliest and moment {N} is the latest.")
+CHANGE_ASK = "Compare the moments in `world` in time order, as explained in `about`, and judge how the shapes change over time. "
+CHANGE_YESNO = {
+    "breaks": "Does a body break apart into separate pieces, or do pieces break off a body?",
+    "joins": "Do separate pieces join together into one body?",
+    "opens": "Does a hole or gap open up in a body?",
+    "closes": "Does a hole or gap in a body close or fill in?",
+    "extends": "Do arms, tails or tendrils grow out of a body?",
+    "retracts": "Do arms, tails or tendrils pull back into a body?",
+    "grows": "Does a body get larger overall?",
+    "shrinks": "Does a body get smaller overall?",
+    "turns": "Does a body, or a part inside it, rotate?",
+    "churns": "Do the parts keep rearranging while the overall shape and size stay about the same?",
+    "still": "Does almost nothing change?"}
+
+
+# Reactions to a poke (12-26, scripts/poke_ask.py; ours, with the rules Felix labelled by): the end of a world left alone beside
+# the end of the same world after one disturbance. Jev is not told which disturbance it was.
+POKE_ABOUT = ("`world` is a picture with two panels. Each panel shows " + _CHANGE_WORLD + ". Both panels started as the same "
+              "world. Panel 1, on the left, was left alone. Panel 2, on the right, was disturbed once and then ran on for the same "
+              "time. Both panels show the end. Each surface wraps around: its left and right edges are the same place, and so are "
+              "its top and bottom edges. A shape cut off at one edge continues at the opposite edge of the same panel, and shapes "
+              "that meet across an edge are joined.")
+POKE_ASK = {                                      # question -> (instructions, options)
+    "kind": ("Look at `world` as explained in `about`. Is what you see in panel 2 the same kind of thing as in panel 1? The number "
+             "of pieces is asked separately.",
+             {"same": "The same kind of thing: the same parts in the same arrangement, even if it is bent, larger, smaller or has a "
+                      "hole or other leftover damage.",
+              "different": "A different kind of thing: it has new parts, or its parts form a new pattern."}),
+    "pieces": ("Look at `world` as explained in `about`. Compare the number of separate pieces in panel 2 with the number in panel 1. "
+               "Bodies whose edges have fused are one piece. Bodies that only touch, or only share a faint glow, are separate "
+               "pieces. With many small pieces, judge roughly.",
+               {"more": "Panel 2 has more separate pieces than panel 1.",
+                "about": "Panel 2 has about the same number of separate pieces as panel 1.",
+                "fewer": "Panel 2 has fewer separate pieces than panel 1."}),
+    "hole": ("Look at `world` as explained in `about`. The disturbance removed the middle of the world in panel 2. Is that hole still "
+             "there at the end?",
+             {"closed": "The hole has closed.", "open": "The hole is still open."})}
+
+
+# Tastes (12-26, scripts/taste_read.py; ours, the list agreed with Felix, after the personalities in Sam's Picbreeder paper). Numbers are
+# those of the first draft, so there are gaps. 1-70: things these worlds have shown. 71-100: reach beyond that. Over 100: movement.
+# Each is asked as a yes/no question about one picture; `about` carries everything that is the same for all, so that a question
+# costs little more than its taste.
+_TASTE_WORLD = ("film of " + _CHANGE_WORLD + ", in time order from left to right: moment 1 is the earliest and moment 5 is the latest")
+TASTE_ABOUT = ("`world` {VIEW} Each question gives one person's taste. Judge only by that taste, not by what is good or interesting in "
+               "general. This person looks through many worlds like this one and chooses the few that fit their taste, to breed new "
+               "worlds from.")
+TASTE_VIEWS = {
+    "plain": "is a picture showing 5 moments from a " + _TASTE_WORLD + ".",
+    "paths": ("is a picture showing 5 moments from a " + _TASTE_WORLD + ". The thin white lines are not part of the world: each shows "
+              "the path that a bit of the pattern took since the moment before, and its white dot is where that bit is now. No line "
+              "means that it hardly moved."),
+    "close": ("is a picture with two rows of 5 moments from a " + _TASTE_WORLD + ", in each row. The top row covers the whole film, with "
+              "long gaps. The bottom row shows moments close together, from the middle of the same film, so that small movements can "
+              "be followed.")}
+TASTE_ASK = "The taste: \"{T}\" Would this person choose `world`?"
+TASTE_CLOSE = "The taste: \"{T}\" How close does `world` come to it?"
+TASTE_CLOSE_OPTIONS = {"none": "Nothing like it.", "little": "A little like it.", "partly": "Partly there.", "nearly": "Nearly there.",
+                       "full": "Exactly this."}
+TASTES = {
+    1: 'I like one large, round, compact body.',
+    2: 'I like long, curved, worm-like bodies.',
+    3: 'I like star shapes with pointed rays.',
+    4: 'I like bodies made of a few rounded lobes.',
+    5: 'I like irregular, sprawling bodies that reach out unevenly.',
+    6: 'I like rings with an empty middle.',
+    7: 'I like chains of beads linked together.',
+    9: 'I like a body with a bud or neck sticking out of one side.',
+    10: 'I like thin, branching shapes, like roots or coral.',
+    11: 'I like thick, solid shapes with no thin parts.',
+    12: 'I like lopsided shapes with no matching halves.',
+    13: 'I like shapes that look the same from every side.',
+    14: 'I like a body that fills most of the picture.',
+    15: 'I like a small body with a lot of empty space around it.',
+    16: 'I like a single body and nothing else.',
+    17: 'I like many separate bodies of about the same size.',
+    19: 'I like two bodies side by side.',
+    20: 'I like bodies of two clearly different kinds in one world.',
+    21: 'I like worlds where every body is the same kind.',
+    22: 'I like bodies packed tightly side by side.',
+    23: 'I like bodies spread far apart.',
+    24: 'I like bodies joined by thin bridges.',
+    25: 'I like bodies lined up in a row or a curve.',
+    27: 'I like a body with a smaller body inside it.',
+    28: 'I like rings inside a body, like a target.',
+    29: 'I like curving stripes inside a body, like a maze.',
+    30: 'I like large, evenly spaced dots inside a body.',
+    31: 'I like a body with one bright core in its center.',
+    32: 'I like a body with several bright cores.',
+    33: 'I like a body with two different patterns inside, side by side.',
+    34: 'I like a body with a plain inside and no pattern.',
+    35: 'I like a body packed with many different parts.',
+    37: 'I like a body divided into rooms by walls.',
+    39: 'I like small cells in a ring around a big body, at a distance.',
+    40: 'I like small cells sitting right against a big body.',
+    41: 'I like small cells attached to a big body by short stalks.',
+    42: 'I like a wide field of wavy lines around a body.',
+    43: 'I like smooth ripples spreading out around a body.',
+    44: 'I like a body on an empty background.',
+    45: 'I like small bodies around a main one that all look different from each other.',
+    46: 'I like it when one body breaks into two.',
+    47: 'I like it when a body breaks into many pieces.',
+    48: 'I like it when separate bodies join into one.',
+    49: 'I like it when pieces split and join again, over and over.',
+    50: 'I like worlds that never sit still.',
+    51: 'I like worlds that settle and keep their shape.',
+    52: 'I like slow change that I can follow from picture to picture.',
+    53: 'I like a sudden big change between two pictures.',
+    54: 'I like it when the outline stays the same while the inside rearranges.',
+    55: 'I like it when the inside stays the same while the outline changes.',
+    57: 'I like it when a ring or wall opens up.',
+    58: 'I like it when a gap closes up.',
+    59: 'I like it when everything gathers toward the middle.',
+    60: 'I like it when everything spreads outward.',
+    61: 'I like worlds that end up completely different from how they began.',
+    62: "I like it when something appears that wasn't in the first picture.",
+    63: 'I like worlds that get simpler as time goes on.',
+    65: 'I like a chain that breaks into single beads.',
+    66: 'I like a big body that sheds small ones.',
+    67: 'I like small cells that get absorbed by a big one.',
+    68: 'I like a worm-like body that bends into a new shape.',
+    69: 'I like a star that gains or loses rays.',
+    71: 'I like it when a body splits and both halves look like the original.',
+    74: 'I like it when small bodies gather and build a larger body with separate parts.',
+    75: 'I like it when a body sheds a small copy of itself.',
+    76: 'I like it when two bodies trade pieces.',
+    77: 'I like it when a body turns inside out, so its inside ends up outside.',
+    78: 'I like it when a shape falls apart and then comes back.',
+    79: 'I like it when one body follows another around.',
+    80: 'I like it when two bodies circle each other.',
+    81: 'I like it when a body grows a new part and keeps it.',
+    82: 'I like it when a chain or worm closes into a loop.',
+    83: 'I like it when bodies change one after another, like a wave passing through.',
+    84: 'I like it when one kind of body slowly replaces another kind.',
+    85: 'I like it when a body goes through stages, holding each shape before the next.',
+    86: 'I like small bodies inside bigger bodies inside an even bigger one.',
+    87: 'I like a body with a clear front and back.',
+    88: 'I like a body whose left and right halves mirror each other, like an insect.',
+    89: 'I like a body made of parts that each look different, like a head, a middle and a tail.',
+    90: 'I like a web that links the whole world together.',
+    91: 'I like straight lines and sharp corners.',
+    93: 'I like a body with separate limbs.',
+    94: 'I like loops linked together, like a chain of rings.',
+    96: 'I like a wall that divides the world into two different halves.',
+    97: 'I like shapes that look like an animal seen from above.',
+    98: 'I like shapes that look like a flower with layers of petals.',
+    99: 'I like separate bodies arranged into a bigger shape, such as a circle or a triangle.',
+    100: 'I like a body with an opening, like a mouth or a cup.',
+    101: 'I like bodies that travel in a straight line.',
+    102: 'I like bodies that wander with no fixed direction.',
+    103: 'I like bodies that spin in place.',
+    104: 'I like small bodies that orbit a big one.',
+    105: 'I like bodies that drift apart.',
+    106: 'I like bodies that move toward each other.',
+    107: 'I like bodies that all move the same way, like a flock.',
+    108: 'I like bodies that each move their own way.',
+    109: 'I like fast-moving bodies.',
+    110: 'I like bodies that drift slowly.',
+    111: 'I like bodies that crawl by stretching and pulling themselves in.',
+    112: 'I like bodies that bounce away from each other when they meet.',
+}
+# The `one` arm of scripts/taste_search.py: every agent has this taste (the criterion of the earlier searches, worded as a taste).
+TASTE_ONE = "I like worlds that are interesting as artificial life: rich structure or behavior, more like something alive."
+TASTE_OPPOSITES = [(1, 5), (10, 11), (12, 13), (14, 15), (16, 17), (20, 21), (22, 23), (34, 35), (42, 44), (47, 48), (50, 51), (52, 53),
+                   (54, 55), (57, 58), (59, 60), (66, 67), (101, 102), (105, 106), (107, 108), (109, 110)]
+
+
 # ---------- lookup ----------
 
 def get_prompt(prompt_id: str) -> dict[str, str]:
