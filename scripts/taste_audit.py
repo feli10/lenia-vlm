@@ -2,7 +2,7 @@
 run's saved files and works out every decision again from the rules in the project doc "Crowd of tastes - design". It prints whether each
 rule held, never how the arms compare, so Felix's sheets stay blind. No calls, a few seconds.
 
-  python scripts/taste_audit.py RUNS/crowd-s4 RUNS/crowd-one-s4 RUNS/crowd-none-s4      # also halfway through a run
+  python scripts/taste_audit.py RUNS/crowd2-s4 RUNS/crowd2-one-s4 RUNS/crowd2-none-s4      # also halfway through a run
 Exit code 1 if any rule was broken.
 """
 from __future__ import annotations
@@ -40,8 +40,9 @@ def audit(run: Path) -> list:
             fail("size", f"generation {i} is round {s['round']} generation {s['gen']}")
     path, taste, published, archive = {}, {}, {}, []
     drift = {g: [] for g in range(1, a["gens"] + 1)}
-    changed, rings, beta, place, place0, tied, answers = [], 0, {g: [] for g in drift}, [], [], [], []
+    changed, rings, beta, place, place0, place2, tied, answers = [], 0, {g: [] for g in drift}, [], [], [], [], []
     missing = 0
+    said = {}                                                         # {(round, generation): (pictures shown to the judge, without an answer)}
     for s in steps:
         r, g = s["round"], s["gen"]
         P = {(w, t): p for w, t, p in s["answers"]}
@@ -84,6 +85,9 @@ def audit(run: Path) -> list:
             ps = {w: P[w, t] for w in pool if (w, t) in P}
             if judged:
                 missing += len(pool) - len(ps)
+                shown, blank = said.setdefault((r, g), (set(), set()))
+                shown.update(pool)
+                blank.update(w for w in pool if not any(k[0] == w for k in P))
             if pool and (ps or not judged):
                 if x["world"] not in pool:
                     fail("choice", f"round {r} generation {g} session {n} took {x['world']}, which it was not offered")
@@ -112,11 +116,25 @@ def audit(run: Path) -> list:
                         drift[g].append(v["m"] - u["m"])
                 if 0.501 < q["beta"] < 3.999:
                     beta[g].append(math.log(q["beta"] / p["beta"]))
-        if g == a["gens"]:                                            # 3. publishing
+        if g == a["gens"]:                                            # 3. publishing: the best answer, or without a judge any child on the path
             for x in s["sessions"]:
-                kids = [(w, p) for w, p in path[x["n"]][1:] if w != path[x["n"]][0][0]]
-                if kids:
-                    published[x["n"]] = kids[-1][0] if not judged else max(kids, key=lambda y: -1 if y[1] is None else y[1])[0]
+                kids = [(w, p, i) for i, (w, p) in enumerate(path[x["n"]]) if i and w != path[x["n"]][0][0]]
+                scored = [k for k in kids if k[1] is not None]
+                if pilot:                                             # a pilot publishes nothing: its favourites, for the film check below
+                    if kids:
+                        published[x["n"]] = max(kids, key=lambda y: -1 if y[1] is None else y[1])[0]
+                    continue
+                if not (scored if judged else kids):
+                    if x.get("published"):
+                        fail("publish", f"session {x['n']} published without a usable child")
+                    continue
+                w = published[x["n"]] = x.get("published")
+                if w not in [k[0] for k in kids]:
+                    fail("publish", f"session {x['n']} published {w}, which is not a child on its path")
+                elif judged and max(k[1] for k in kids if k[0] == w and k[1] is not None) != max(k[1] for k in scored):
+                    fail("publish", f"session {x['n']} did not publish the child with the best answer")
+                elif not judged:
+                    place2.append((min(j for j, k in enumerate(kids) if k[0] == w) + 0.5) / len(kids))
             if not pilot:
                 archive += [published[x["n"]] for x in s["sessions"] if published.get(x["n"]) and published[x["n"]] not in archive]
 
@@ -130,6 +148,7 @@ def audit(run: Path) -> list:
     say("noise", f"{sum(w['noise'] for w in world.values())} speckled worlds, none offered to anyone")
     if not pilot:
         say("archive", f"offers came only from the seeds and earlier published worlds ({len(archive)} now)")
+        say("publish", f"{len(published)} worlds, each " + ("the child with the best answer" if judged else "a child on its session's path"))
     say("litters", f"{a['children']} children each")
     say("choice", "always the best answer" if judged else "always one of the offered worlds")
     for g, d in drift.items():
@@ -144,10 +163,11 @@ def audit(run: Path) -> list:
     ends = [np.std(drift[g]) / 0.01 for g in drift if len(drift[g]) > 100]
     say("mutation", f"strength {ends[0]:.2f} to {ends[-1]:.2f} measured, no ring edits" if ends else "too few worlds to measure")
     if judged:
-        if missing > 0.01 * max(len(answers), 1):
-            fail("answers", f"{missing} missing")
-        if answers and (np.std(answers) < 0.05 or np.mean(tied) > 0.4):
-            fail("answers", f"they hardly tell worlds apart: spread {np.std(answers):.2f}, best answer tied in {np.mean(tied):.0%}")
+        for (r, g), (shown, blank) in said.items():                   # the search doesn't save more holes than this
+            if len(blank) > max(1, 0.01 * len(shown)):
+                fail("answers", f"round {r} generation {g}: no answer for {len(blank)} of {len(shown)} pictures")
+        if answers and (np.std(answers) < 0.01 or np.mean(tied) > 0.8):     # a dead judge. Many ties are no broken rule: the line below shows them
+            fail("answers", f"they don't tell worlds apart: spread {np.std(answers):.3f}, best answer tied in {np.mean(tied):.0%}")
         say("answers", f"{len(answers):,} answers, {missing} missing, best answer tied in {np.mean(tied):.0%} of choices" if answers else "none yet")
         db = run / "ask_cache.sqlite"
         if a["judge"] != "fake" and db.exists():
@@ -156,7 +176,7 @@ def audit(run: Path) -> list:
                 fail("model", str(snap))
             say("model", f"one version throughout: {', '.join(map(str, snap))}; ${steps[-1]['spent_usd']:.2f}")
     else:
-        for name, v in (("children", place), ("starts", place0)):     # evenly spread over the offered worlds?
+        for name, v in (("children", place), ("starts", place0), ("published", place2)):     # evenly spread over the offered worlds?
             if len(v) >= 40:
                 z = (np.mean(v) - 0.5) / math.sqrt(1 / 12 / len(v))
                 if abs(z) > 4:

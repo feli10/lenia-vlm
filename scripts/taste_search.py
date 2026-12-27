@@ -6,11 +6,11 @@ session it publishes the child it liked best.
   python scripts/taste_search.py run --out RUNS/taste-pilot --like RUNS/asal-illum-s1 --starts s044,s048 --backend auto     # pilot
   python scripts/taste_search.py cards --out RUNS/taste-pilot            # Felix's blind page; no calls. Before `report`
   python scripts/taste_search.py report --out RUNS/taste-pilot --answers "Breeding cards: 1L 2R ..."                        # no calls
-  python scripts/taste_search.py run --out RUNS/crowd-s4 --like RUNS/asal-illum-s1 --sessions 100 --arm crowd --max-usd 0.9 # step 2
-  python scripts/taste_search.py compare --out RUNS/crowd-compare-s4 --run crowd=RUNS/crowd-s4 --run one=RUNS/crowd-one-s4 \\
-      --run none=RUNS/crowd-none-s4 --asal RUNS/asal-illum-s1            # Felix's blind sheets and the numbers; DINOv2, no calls
-  python scripts/taste_search.py verdict --out RUNS/crowd-compare-s4 --answers "Sheets: 1LR 2RR ..."
-      (too close to call: `compare --draw 2` into a second folder, then `verdict --out SECOND --also FIRST --answers ...`)
+  python scripts/taste_search.py run --out RUNS/crowd2-s4 --like RUNS/asal-illum-s1 --sessions 100 --arm crowd --max-usd 0.9 # step 2
+  python scripts/taste_search.py compare --out RUNS/crowd2-compare-s4 --run crowd=RUNS/crowd2-s4 --run one=RUNS/crowd2-one-s4 \\
+      --run none=RUNS/crowd2-none-s4 --asal RUNS/asal-illum-s1            # Felix's blind sheets and the numbers; DINOv2, no calls
+  python scripts/taste_search.py verdict --out RUNS/crowd2-compare-s4 --answers "Sheets: 1LR 2RR ..."
+      (too close to call: `compare --draw 2 --also FIRST --out SECOND ...`, then `verdict --out SECOND --also FIRST --answers ...`)
   Offline dry run: python3 tests/test_taste_search.py (fake judge, 64 px worlds).
 
 Two ways to run
@@ -18,7 +18,7 @@ Two ways to run
               have the same parent. So what differs between two agents from one start can only come from their choices.
   --sessions  SEARCH. Sessions run --at-once at a time. Each agent sees --show random worlds of the archive (the seeds and every world
               published so far) and starts from the one it likes best. --arm crowd: a different taste per session; one: every agent
-              has the single taste prompts.TASTE_ONE; none: starts, parents and the published world (one of the last litter) are
+              has the single taste prompts.TASTE_ONE; none: starts, parents and the published world (any child on the session's path) are
               picked at random, no judge.
 Both: 8 generations of 8 children.
 
@@ -58,11 +58,14 @@ looping worlds a sheet, two forced choices per pair: which sheet is more varied,
   against one taste   more varied on at least 21 of 30 (chance 15; odds of 2.1%), and worth keeping on at least 10 (not clearly worse)
   against no taste    worth keeping on at least 21 of 30, and more varied on at least 10
 16 to 20 where 21 is hoped for is TOO CLOSE TO CALL, not a fail: at a true preference of 60%, 30 pairs reach 21 only 18% of the time.
-Then 30 more pairs with new sheets (--draw 2), and 39 of all 60 are needed. Both steps together pass a crowd that is no better 3% of
-the time, one that is preferred 65% of the time 60%, and 70% of the time 86%.
+Then 30 more pairs with new sheets for that comparison only (--draw 2), and 39 of all 60 are needed. A mark that the first 30 settled
+stays settled. If pairs were independent, both steps together would pass a crowd that is no better 3% of the time, one that is preferred
+65% of the time 60%, and 70% of the time 86%.
 Each arm is on the left in exactly half the pairs of its comparison (earlier sessions had strong side leans).
-The odds treat pairs as independent; each world is on 2 to 6 sheets, so they are a bit optimistic. And it is one run per arm: a pass
-is a reason to repeat from another start, not yet a finding about crowds. Beside them, numbers no arm was choosing by: seed families, DINOv2 variety of the published worlds (last moment, 224 px), and how much they change (Felix has leaned
+THE ODDS ABOVE ARE TOO GOOD (12-27, a separate reviewer and a rough model of ours): all pairs show the same 100 worlds of one run, from a
+few related families, so one lucky family tilts many pairs. An arm that is no better in general reaches 21 of 30 for "worth keeping" in
+about 6 to 24% of runs, not 2%, and more pairs of the same worlds don't help. So a pass is a reason to repeat from the second seeds, never
+yet a finding. Beside them, numbers no arm was choosing by: seed families, DINOv2 variety of the published worlds (last moment, 224 px), and how much they change (Felix has leaned
 to livelier worlds before).
 
 Pilot tastes: chosen by rule from step 1, before breeding anything: "breaks into many pieces" and "settles" (events Jev's answers
@@ -97,7 +100,7 @@ import taste_read as TR
 from taste_audit import audit
 from lenia import backend, seeds
 from lenia.config import REPO_ROOT, load
-from lenia.judge import JEV_USD_PER_TOKEN, AskQuery, BudgetError, Judge, load_env
+from lenia.judge import JEV_USD_PER_TOKEN, AskQuery, BudgetError, FatalAPIError, Judge, load_env
 from lenia.mace import mutate, texture
 from lenia.prompts import TASTE_ABOUT, TASTE_ABOUT_ONE, TASTE_ASK, TASTE_ONE, TASTE_VIEWS, TASTES
 from lenia.sim import Rule
@@ -114,6 +117,12 @@ DIGITS = np.frombuffer(zlib.decompress(base64.b64decode(  # "1".."5" as drawn on
 
 def text_of(t: int) -> str:
     return TASTE_ONE if t == ONE else TASTES[t]
+
+
+def texts_of(a: dict) -> dict:
+    """Every word this run's Jev gets, by what it is."""
+    return {"about": TASTE_ABOUT_ONE if a["arm"] == "one" else TASTE_ABOUT, "view": TASTE_VIEWS["plain"], "ask": TASTE_ASK,
+            "tastes": {str(t): text_of(t) for t in ([ONE] if a["arm"] == "one" else a["tastes"])}} if a["arm"] != "none" else {}
 
 
 # ---------- growing and drawing ----------
@@ -193,7 +202,7 @@ class Run:
             self.world[w["id"]] = {**w, "file": f"r{s['round']:02d}_g{s['gen']}"}
         for x in s["sessions"]:
             S = self.sessions.setdefault(x["n"], {"n": x["n"], "taste": x["taste"], "path": []})
-            S["path"].append({k: x[k] for k in ("world", "p", "mean", "asked")})
+            S["path"].append({k: x[k] for k in ("world", "p", "mean", "asked", "published") if k in x})
 
     def save(self, s: dict, films: dict) -> None:
         name = f"r{s['round']:02d}_g{s['gen']}"
@@ -224,12 +233,10 @@ class Run:
         return max(self.sessions[n]["path"], key=lambda x: -1 if x["p"] is None else x["p"])
 
     def published(self, n: int):
-        """What a finished session adds to the archive: its favourite child, or without a judge the last one picked. None if it never
-        had a usable child."""
-        kids = [x for x in self.sessions[n]["path"][1:] if x["world"] != self.sessions[n]["path"][0]["world"]]
-        if len(self.sessions[n]["path"]) < self.a["gens"] + 1 or not kids:
-            return None
-        return kids[-1]["world"] if self.a["arm"] == "none" else max(kids, key=lambda x: -1 if x["p"] is None else x["p"])["world"]
+        """What a finished session adds to the archive (chosen in `publish`, saved with the last generation). None if it isn't finished or
+        never had a usable child."""
+        s = self.sessions[n]
+        return s["path"][-1].get("published") if len(s["path"]) == self.a["gens"] + 1 else None
 
     def archive(self) -> list:
         """The seeds and everything published, in order, without grid noise."""
@@ -245,13 +252,27 @@ def make_judge(name: str, cache: Path, max_usd: float, config=None) -> Judge:
     return Judge(name, jc, cache, yes=True, log=lambda m: print(m, file=sys.stderr, flush=True) if "WARNING" in m or "failed" in m else None)
 
 
+WAITS = (30, 120)                                                    # seconds before failed requests are asked a second and a third time
+
+
 def ask(judge: Judge, wants: dict, pics: dict, desc: str) -> dict:
-    """wants: {world: [tastes]} -> {(world, taste): P(this person would choose it)}; a failed request leaves its answers out."""
+    """wants: {world: [tastes]} -> {(world, taste): P(this person would choose it)}. Failed requests are asked again, twice; what still
+    fails is left out. Answers that came are in the cache and not paid again."""
     ids = [w for w in wants if wants[w]]
     about = (TASTE_ABOUT_ONE if any(ONE in wants[w] for w in ids) else TASTE_ABOUT).replace("{VIEW}", TASTE_VIEWS["plain"])
-    qs = [AskQuery(pics[w], about, {f"t{t}": {"type": "noul", "instructions": TASTE_ASK.replace("{T}", text_of(t))} for t in wants[w]})
-          for w in ids]
-    return {(w, int(k[1:])): p for w, r in zip(ids, judge.ask_many(qs, desc) if qs else []) if r for k, p in r.items()}
+    qs = {w: AskQuery(pics[w], about, {f"t{t}": {"type": "noul", "instructions": TASTE_ASK.replace("{T}", text_of(t))} for t in wants[w]})
+          for w in ids}
+    got = {w: r for w, r in zip(qs, judge.ask_many(list(qs.values()), desc) if qs else []) if r}      # all failing at once stops the run here
+    for wait in WAITS:
+        left = [w for w in qs if w not in got]
+        if not left:
+            break
+        time.sleep(wait)
+        try:
+            got.update({w: r for w, r in zip(left, judge.ask_many([qs[w] for w in left], f"{desc}, again")) if r})
+        except FatalAPIError:                                         # the few that failed before all failed again: wait and try once more
+            pass
+    return {(w, int(k[1:])): p for w in qs if w in got for k, p in got[w].items()}
 
 
 # ---------- run ----------
@@ -265,9 +286,10 @@ def start_state(a) -> dict:
     tastes = [int(t) for t in a.tastes.split(",")] if a.tastes else PILOT if a.starts else list(TASTES)
     if a.starts and a.arm != "crowd":
         sys.exit("--starts compares tastes with each other, so it needs --arm crowd")
-    return {"args": {"arm": a.arm, "starts": a.starts.split(",") if a.starts else None, "sessions": None if a.starts else a.sessions,
+    st = {"args": {"arm": a.arm, "starts": a.starts.split(",") if a.starts else None, "sessions": None if a.starts else a.sessions,
                      "tastes": tastes, "gens": a.gens, "children": a.children, "show": a.show, "at_once": a.at_once, "seed": a.seed,
                      "judge": a.judge, "sched": list(SCHED)}, "settings": s, "like": str(a.like)}
+    return {**st, "texts": texts_of(st["args"])}
 
 
 def plan(a: dict) -> list:
@@ -293,6 +315,13 @@ def run(a) -> None:
     if a.sim_batch:
         ea.sim_batch = a.sim_batch
     judged = g["arm"] != "none"
+    texts = json.loads((out / "state.json").read_text()).get("texts")
+    if texts is None and R.steps and not g["starts"]:
+        sys.exit("STOPPED: this run was started by an older version of the script (before 12-27, evening), whose sessions published by another rule. "
+                 "Start again in a new folder. Nothing was asked or grown.")
+    if texts is not None and texts != texts_of(g):                       # section 2 of the notebook pulls the newest code after a disconnect
+        sys.exit("STOPPED: the words Jev gets (lenia/prompts.py) have changed since this run started, so its second half would be another "
+                 "experiment. Put the old words back, or start again in a new folder. Nothing was asked or grown.")
     judge = make_judge(g["judge"], out / "ask_cache.sqlite", a.max_usd, a.config)
     if judged and g["judge"] != "fake" and not judge._key_value():
         sys.exit("TYPESAFE_API_KEY is not set (.env): stopping before any simulation")
@@ -313,9 +342,12 @@ def run(a) -> None:
                 s, films = (first if gen == 0 else generation)(R, judge if judged else None, r, gen, group, seed_rule)
             except BudgetError as e:                                      # whole generations stand; paid answers are cached
                 sys.exit(f"stopped in round {r}, generation {gen}: {e}")
+            miss = sum(x["asked"][0] - x["asked"][1] for x in s["sessions"])
+            if judged and s["unread"] > max(1, 0.01 * s["shown"]):
+                sys.exit(f"STOPPED in round {r + 1}, generation {gen}: Jev gave no answer for {s['unread']} of {s['shown']} pictures in three tries. "
+                         "This generation was not saved. Run the same cell again later: it goes on from here, and paid answers are kept.")
             s["sec"], s["spent_usd"] = round(time.time() - t0, 1), round(judge.cache.total_cost(), 5)
             R.save(s, films)
-            miss = sum(x["asked"][0] - x["asked"][1] for x in s["sessions"])
             print(f"round {r + 1} of {len(rounds)}, generation {gen} of {g['gens']}: {len(s['worlds'])} worlds grown "
                   f"({sum(w['noise'] for w in s['worlds'])} grid noise), {len(R.world):,} in all, judge ${s['spent_usd']:.3f}, "
                   f"{s['sec']:.0f} s{f', {miss} ANSWERS MISSING' if miss else ''}", file=sys.stderr, flush=True)
@@ -351,6 +383,17 @@ def pick(cands: list, ps: dict, rng) -> tuple:
     return top[int(rng.integers(len(top)))], best, round(float(np.mean(list(ps.values()))), 4)
 
 
+def publish(path: list, judged: bool, rng):
+    """The world a session publishes: the child on its path with the best answer (a random one of equals), or without a judge a random child
+    on its path, from any generation. (Changed 12-27, before the first search: no taste always published from the last litter, while the
+    pilot's favourites came from generation 5.5 on average. So its worlds would have been further from the seeds for that reason alone.)"""
+    kids = [x for x in path[1:] if x["world"] != path[0]["world"]]
+    if judged:
+        best = max((x["p"] for x in kids if x["p"] is not None), default=None)
+        kids = [x for x in kids if x["p"] == best] if best is not None else []
+    return kids[int(rng.integers(len(kids)))]["world"] if kids else None
+
+
 def first(R: Run, judge, r: int, gen: int, group: list, seed_rule: dict) -> tuple:
     """Generation 0: where each session of the round starts."""
     g = R.a
@@ -378,7 +421,7 @@ def first(R: Run, judge, r: int, gen: int, group: list, seed_rule: dict) -> tupl
         ps = {w: P[w, t] for w in options[n] if (w, t) in P}
         w, p, mean = pick(options[n], ps, np.random.default_rng([g["seed"], 59, n]))
         ss.append({"n": n, "taste": t, "world": w, "p": p, "mean": mean, "asked": [len(options[n]) * bool(judge), len(ps)], "options": options[n]})
-    return {"round": r, "gen": 0, "worlds": worlds, "answers": [[w, t, p] for (w, t), p in P.items()], "sessions": ss}, films
+    return {"round": r, "gen": 0, "shown": len(wants) if judge else 0, "unread": len(set(wants) - {w for w, _ in P}) if judge else 0, "worlds": worlds, "answers": [[w, t, p] for (w, t), p in P.items()], "sessions": ss}, films
 
 
 def generation(R: Run, judge, r: int, gen: int, group: list, seed_rule: dict) -> tuple:
@@ -408,7 +451,7 @@ def generation(R: Run, judge, r: int, gen: int, group: list, seed_rule: dict) ->
                     wants[i].append(t)
         P = ask(judge, wants, {i: picture(films[i][MOMENTS], here[i]["crop"]) for i in wants}, f"generation {gen}")
     ss = []
-    for n, t, _ in group:
+    for n, t, s in group:
         ps = {i: P[i, t] for i in mine[n] if (i, t) in P}
         last = R.sessions[n]["path"][gen - 1]
         if mine[n] and (ps or not judge):
@@ -416,7 +459,9 @@ def generation(R: Run, judge, r: int, gen: int, group: list, seed_rule: dict) ->
         else:                                                             # a whole litter of grid noise or failed calls: breed the parent again
             w, p, mean = last["world"], last["p"], None
         ss.append({"n": n, "taste": t, "world": w, "p": p, "mean": mean, "asked": [len(mine[n]) * bool(judge), len(ps)]})
-    return {"round": r, "gen": gen, "worlds": worlds, "answers": [[w, t, p] for (w, t), p in P.items()], "sessions": ss}, films
+        if gen == g["gens"] and not s:
+            ss[-1]["published"] = publish(R.sessions[n]["path"] + [ss[-1]], bool(judge), np.random.default_rng([g["seed"], 67, n]))
+    return {"round": r, "gen": gen, "shown": len(wants) if judge else 0, "unread": len(set(wants) - {w for w, _ in P}) if judge else 0, "worlds": worlds, "answers": [[w, t, p] for (w, t), p in P.items()], "sessions": ss}, films
 
 
 def second_reading(R: Run, judge) -> None:
@@ -570,6 +615,22 @@ def needed(n: int) -> int:
     return next(k for k in range(n + 1) if sum(comb(n, j) for j in range(k, n + 1)) / 2 ** n <= 0.025)
 
 
+def read_answers(d: Path) -> list:
+    """-> [(against, the crowd's side, his answers to the two questions)] of one page."""
+    got = json.loads((d / "answers.json").read_text())
+    return [(k["against"], k["crowd"], got[str(k["pair"])]) for k in json.loads((d / "sheets_key.json").read_text())]
+
+
+WINS = {"one": 0, "none": 1}                                         # the question the crowd must win against each arm (0 varied, 1 keep)
+
+
+def tally(ks: list, o: str) -> tuple:
+    """-> (pairs, needed for a win, needed for no clear loss, [crowd chosen for each question], what the winning question says)"""
+    q = [k for k in ks if k[0] == o]
+    n, hi, c = len(q), needed(len(q)), [sum(k[2][i] == k[1] for k in q) for i in (0, 1)]
+    return n, hi, n - hi + 1, c, "met" if c[WINS[o]] >= hi else "too close to call" if c[WINS[o]] > n / 2 else "not met"
+
+
 def compare(a) -> None:
     from lenia.embed import Embedder
     out = Path(a.out)
@@ -584,6 +645,14 @@ def compare(a) -> None:
             sys.exit(f"{path} is not a search with --arm {name}")
         if len(runs[name].steps) != len(plan(runs[name].a)) * (runs[name].a["gens"] + 1) and not a.practice:
             sys.exit(f"{path} is not finished: {len(runs[name].steps)} generations so far. Run it again, it resumes")
+    against = [o for o in runs if o != "crowd"]
+    if (a.draw > 1) != bool(a.also):
+        sys.exit("extra pairs (--draw 2) need --also FIRST, the folder of the first pairs, and only they do")
+    if a.also:                                                         # extra pairs only where the first ones were too close to call
+        ks = read_answers(Path(a.also))
+        against = [o for o in against if any(k[0] == o for k in ks) and tally(ks, o)[4] == "too close to call"]
+        if not against:
+            sys.exit("no comparison was too close to call: no extra pairs needed")
     if "crowd" not in runs or len(runs) < 2:
         sys.exit("--run crowd=... and at least one of --run one=..., --run none=...")
     same = {json.dumps([R.a[k] for k in ("sessions", "gens", "children", "show", "at_once", "seed")] + [vars(R.ea)], sort_keys=True) for R in runs.values()}
@@ -639,8 +708,8 @@ def compare(a) -> None:
         return s_[:PAIRS]
     if min(map(len, pub.values())) < SHEET:
         sys.exit(f"an arm published fewer than {SHEET} different worlds: {({k: len(v) for k, v in pub.items()})}")
-    deck = [(o, x, y) for o in runs if o != "crowd" for x, y in zip(draw("crowd"), draw(o))]
-    left = [bool(q) for o in runs if o != "crowd" for q in rng.permutation([i % 2 for i in range(PAIRS)])]     # half and half in each comparison
+    deck = [(o, x, y) for o in against for x, y in zip(draw("crowd"), draw(o))]
+    left = [bool(q) for o in against for q in rng.permutation([i % 2 for i in range(PAIRS)])]     # half and half in each comparison
     mix = rng.permutation(len(deck))
     deck, left = [deck[i] for i in mix], [left[i] for i in mix]
     ids = sorted({("crowd", w) for _, x, _ in deck for w in x} | {(o, w) for o, _, y in deck for w in y})
@@ -671,27 +740,28 @@ def verdict(a) -> None:
         f.write_text(json.dumps(got))
     if not f.exists():
         sys.exit("give Felix's line with --answers first")
-    ks = []                                                           # (against, crowd's side, answer to each question)
-    for d in [out, *map(Path, a.also or [])]:
-        got = json.loads((d / "answers.json").read_text())
-        ks += [(k["against"], k["crowd"], got[str(k["pair"])]) for k in json.loads((d / "sheets_key.json").read_text())]
+    first = read_answers(Path(a.also)) if a.also else read_answers(out)
+    extra = read_answers(out) if a.also else []
+    ks = first + extra
     L = [f"# A crowd of tastes against the other arms ({out.name})", "", "## Felix, blind", "",
          "How often he chose the crowd's sheet. Two marks per comparison: win where the other arm should be weak, don't lose clearly where it is strong.", "",
          "| crowd against | more varied | more worth keeping | marks |", "|---|---|---|---|"]
     met, close = [], False
-    for o, win in (("one", 0), ("none", 1)):
-        q = [k for k in ks if k[0] == o]
-        if q:
-            n, hi = len(q), needed(len(q))
-            lo, c = n - hi + 1, [sum(k[2][i] == k[1] for k in q) for i in (0, 1)]
-            said = "met" if c[win] >= hi else "too close to call" if c[win] > n / 2 else "not met"
-            close |= said == "too close to call"
-            met += [said == "met", c[1 - win] >= lo]
+    for o, win in WINS.items():
+        if any(k[0] == o for k in first):
+            n, hi, lo, c, said = tally(first, o)
+            safe = c[1 - win] >= lo                                    # settled by the first 30; the extra pairs are for the question that was close
             cell = [f"{c[i]} of {n} " + (f"(hoped for {hi})" if i == win else f"(at least {lo})") for i in (0, 1)]
-            L.append(f"| {ARMS[o]} | {cell[0]} | {cell[1]} | win: {said}; no clear loss: {'met' if met[-1] else 'not met'} |")
-    L += ["", f"**{sum(met)} of {len(met)} marks met.** One run per arm: a pass is a reason to repeat from another start."]
+            if said == "too close to call" and any(k[0] == o for k in extra):
+                n, hi, _, c, said = tally(ks, o)
+                cell[win] += f", with the extra pairs {c[win]} of {n} (hoped for {hi})"
+            close |= said == "too close to call"
+            met += [said == "met", safe]
+            L.append(f"| {ARMS[o]} | {cell[0]} | {cell[1]} | win: {said}; no clear loss: {'met' if safe else 'not met'} |")
+    L += ["", f"**{sum(met)} of {len(met)} marks met.** This is one run per arm. Luck alone meets \"worth keeping\" in about 6 to 24% of runs, not in "
+          "the 2% that independent pairs would give. So a pass is a reason to repeat from the second seeds, not yet a finding."]
     if close:
-        L.append("Too close to call is not a fail: rate 30 more pairs (`compare --draw 2`)." if len(ks) <= 2 * PAIRS else "Still too close to call after the extra pairs.")
+        L.append("Still too close to call after the extra pairs." if extra else "Too close to call is not a fail: rate 30 more pairs for that comparison (`compare --draw 2 --also` this folder).")
     L += ["", "He chose the left sheet " + " and ".join(f"{sum(k[2][i] == 'L' for k in ks)} of {len(ks)} times ({w})" for i, w in ((0, "more varied"), (1, "worth keeping")))
           + ". The crowd was on the left in half of each comparison, so a side lean can't favour it.", "",
           "## Numbers no arm chose by", "", "Variety of the published worlds in DINOv2: average distance between two of them, and the Vendi score (about how many "
@@ -770,12 +840,13 @@ def main() -> None:
     m.add_argument("--asal-set", default="6464", help="its snapshot with the same number of simulations")
     m.add_argument("--embed", default="dinov2_vits14", help="fake for dry runs")
     m.add_argument("--practice", action="store_true", help="on unfinished runs, only to see that this step works")
-    m.add_argument("--draw", type=int, default=1, help="2: other sheets of the same worlds, for 30 more pairs per comparison")
+    m.add_argument("--draw", type=int, default=1, help="2: other sheets of the same worlds: 30 more pairs where --also was too close to call")
+    m.add_argument("--also", default=None, help="with --draw 2: the folder of the first pairs, already rated")
     m.add_argument("--force", action="store_true")
     v = sub.add_parser("verdict")
     v.add_argument("--out", required=True)
     v.add_argument("--answers", default=None, help='the line from the sheets page, e.g. "Sheets: 1LR 2RR ..."')
-    v.add_argument("--also", action="append", default=None, help="an earlier comparison of the same runs, to count together")
+    v.add_argument("--also", default=None, help="for extra pairs: the folder of the first ones, to count together")
     a = p.parse_args()
     {"run": run, "cards": cards, "report": report, "compare": compare, "verdict": verdict}[a.cmd](a)
 

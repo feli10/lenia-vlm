@@ -94,7 +94,7 @@ def test_taste_search(tmp_path=None):
         assert all(o in seeds_ + pub[:2] for x in S.steps[4]["sessions"] for o in x["options"])
         for n, s in S.sessions.items():
             kids = s["path"][1:]
-            assert pub[n] == (kids[-1]["world"] if arm == "none" else max(kids, key=lambda x: x["p"])["world"])
+            assert pub[n] in [k["world"] for k in kids if arm == "none" or k["p"] == max(x["p"] for x in kids)]
         assert {s["taste"] for s in S.sessions.values()} == ({TS.ONE} if arm == "one" else {4, 11, 28, 47})
         assert all(len(x["options"]) == 3 for s in S.steps if s["gen"] == 0 for x in s["sessions"])
     assert not worlds["none"].steps[0]["answers"] and all(x["p"] is None for s in worlds["none"].sessions.values() for x in s["path"])
@@ -116,19 +116,27 @@ def test_taste_search(tmp_path=None):
         assert "| one taste | 6 of 6 (hoped for 6) | 0 of 6 (at least 1) | win: met; no clear loss: not met |" in text
         assert "| no taste | 6 of 6 (at least 1) | 4 of 6 (hoped for 6) | win: too close to call; no clear loss: met |" in text and "--draw 2" in text
         c2 = tmp / "cmp2"
-        call("compare", "--out", c2, "--embed", "fake", "--draw", 2, *[x for k in ("crowd", "one", "none") for x in ("--run", f"{k}={tmp / k}")])
+        call("compare", "--out", c2, "--embed", "fake", "--draw", 2, "--also", c, *[x for k in ("crowd", "one", "none") for x in ("--run", f"{k}={tmp / k}")])
         key2 = json.loads((c2 / "sheets_key.json").read_text())
-        assert [k["worlds"] for k in key2] != [k["worlds"] for k in key]
-        call("verdict", "--out", c2, "--also", c, "--answers", line(key2, range(12)))
+        assert len(key2) == 6 and {k["against"] for k in key2} == {"none"} and sum(k["crowd"] == "L" for k in key2) == 3      # only what was close
+        assert not {str(k["worlds"]) for k in key2} & {str(k["worlds"]) for k in key}
+        call("verdict", "--out", c2, "--also", c, "--answers", line(key2, range(6)))
         text = (c2 / "verdict.md").read_text()
-        assert "| no taste | 12 of 12 (at least 3) | 10 of 12 (hoped for 10) | win: met; no clear loss: met |" in text
+        assert "| one taste | 6 of 6 (hoped for 6) | 0 of 6 (at least 1) | win: met; no clear loss: not met |" in text       # settled marks stay
+        assert "| no taste | 6 of 6 (at least 1) | 4 of 6 (hoped for 6), with the extra pairs 10 of 12 (hoped for 10) | win: met; no clear loss: met |" in text
+        for bad in (["--draw", 2], ["--also", c]):                        # one without the other
+            try:
+                call("compare", "--out", tmp / "cmp3", "--embed", "fake", *bad, "--run", f"crowd={tmp / 'crowd'}", "--run", f"none={tmp / 'none'}")
+                raise AssertionError("should have stopped")
+            except SystemExit as e:
+                assert "--also FIRST" in str(e)
         assert TS.needed(30) == 21 and TS.needed(60) == 39
     finally:
         TS.SHEET, TS.PAIRS = was
 
 
 def test_audit_catches(tmp_path=None):
-    """The checker must notice when a saved run breaks a rule: ten kinds of damage, one at a time."""
+    """The checker must notice when a saved run breaks a rule: thirteen kinds of damage, one at a time."""
     from taste_audit import audit
     tmp = Path(tmp_path or tempfile.mkdtemp())
     like_run(tmp / "like")
@@ -137,8 +145,9 @@ def test_audit_catches(tmp_path=None):
     (tmp / "like" / "state.json").write_text(json.dumps(st))
     real = TS.grow
 
-    def grow(rules, ea):                                                # quick made-up films, some of them speckled
-        rng = np.random.default_rng(len(rules))
+    rng = np.random.default_rng(3)
+
+    def grow(rules, ea):                                                # quick made-up films, different every time, some of them speckled
         return [(rng.integers(1, 255, (25, 3, 64, 64), dtype=np.uint8), float(0.31 * rng.random())) for _ in rules]
     TS.grow = grow
     try:
@@ -192,7 +201,93 @@ def test_audit_catches(tmp_path=None):
     damage("litters", "none", "r01_g3", lose)
     damage("answers", "crowd", "r00_g1", lambda s, d: s.update(answers=s["answers"][5:]))
     damage("tastes", "crowd", "r01_g1", lambda s, d: s["sessions"][0].update(taste=99))
+    def early(s, d):                                                     # publishes a child it did not like best
+        for x in s["sessions"]:
+            path = [y for g in (1, 2, 3) for y in json.loads((d / "steps" / f"r00_g{g}.json").read_text())["sessions"] if y["n"] == x["n"]]
+            if min(y["p"] for y in path) < max(y["p"] for y in path):
+                x["published"] = min(path, key=lambda y: y["p"])["world"]
+                return
+        raise AssertionError("every session's children were tied")
+    damage("publish", "crowd", "r00_g3", early)
+    damage("publish", "none", "r00_g3", lambda s, d: s["sessions"][0].update(published=s["sessions"][1]["published"]))
     damage("films", "crowd", "r00_g0", lambda s, d: next((d / "films").glob("*.npz")).write_bytes(b"") or [f.write_bytes(b"") for f in (d / "films").glob("*.npz")])
+
+
+def test_publish():
+    """A judge's session publishes its best child, evenly among equals; without a judge every generation is equally likely. Never the start."""
+    path = [{"world": "s1", "p": 0.99}] + [{"world": w, "p": p} for w, p in zip("abcdefgh", (0.2, 0.8, 0.1, 0.8, 0.3, None, 0.8, 0.5))]
+    draw = lambda judged, path=path: [TS.publish(path, judged, np.random.default_rng(i)) for i in range(4000)]   # noqa: E731
+    best, free = draw(True), draw(False)
+    assert set(best) == set("bdg") and all(1200 < best.count(w) < 1470 for w in "bdg")
+    assert set(free) == set("abcdefgh") and all(420 < free.count(w) < 580 for w in "abcdefgh")
+    assert TS.publish([path[0]] * 3, True, np.random.default_rng(0)) is None and TS.publish([path[0]] * 3, False, np.random.default_rng(0)) is None
+
+
+def test_stops_itself(tmp_path=None):
+    """Words that change under a paused run stop it; failed requests are asked again, and a generation with holes is never saved."""
+    from taste_audit import audit
+    tmp = Path(tmp_path or tempfile.mkdtemp())
+    like_run(tmp / "like")
+    n = iter(range(10 ** 6))
+    real, words, whole, waits = TS.grow, TS.TASTE_ONE, TS.Judge.ask_many, TS.WAITS
+    TS.grow = lambda rules, ea: [(np.random.default_rng([next(n)]).integers(1, 255, (25, 3, 64, 64), dtype=np.uint8), 0.0) for _ in rules]
+    go = lambda name, arm="one": ["run", "--out", tmp / name, "--like", tmp / "like", "--judge", "fake", "--sessions", 4, "--at-once", 2, "--show", 3,   # noqa: E731
+                                  "--gens", 2, "--arm", arm, "--tastes", "4,11,28,47"]
+
+    def stops(args, what):
+        try:
+            call(*args)
+        except SystemExit as e:
+            assert what in str(e), e
+        else:
+            raise AssertionError(f"should have stopped: {what}")
+    try:
+        for arm in ("one", "crowd", "none"):
+            call(*go(arm, arm), "--rounds", 1)
+        TS.TASTE_ONE = "I like something else."
+        stops(go("one"), "have changed since this run started")
+        assert len(TS.Run(tmp / "one").steps) == 3
+        shutil.copytree(tmp / "one", tmp / "old")                          # a run of the version before the words were saved
+        st = json.loads((tmp / "old" / "state.json").read_text())
+        st.pop("texts")
+        (tmp / "old" / "state.json").write_text(json.dumps(st))
+        stops(go("old"), "older version")
+        call(*go("crowd", "crowd"))                                       # another arm's words don't matter
+        call(*go("none", "none"))
+        TS.TASTE_ONE = words
+        grown, TS.WAITS = [0], (0, 0)
+        grow = TS.grow
+        TS.grow = lambda rules, ea: (grown.__setitem__(0, grown[0] + bool(rules)), grow(rules, ea))[1]
+
+        def flaky(good: list):                                            # good: how many answers each call to the judge lets through
+            left = iter(good)
+
+            def many(self, qs, desc="ask"):
+                r = whole(self, qs, desc)
+                k = next(left, None)
+                r = r if k is None else r[:k] + [None] * (len(r) - k)
+                if k == 0 and len(r) >= 4:
+                    raise TS.FatalAPIError("all failed")
+                return r
+            return many
+        TS.Judge.ask_many = flaky([1, 0, None])                           # one answer, then none, then all: within one generation
+        call(*go("one"))
+        S = TS.Run(tmp / "one")
+        assert len(S.steps) == 6 and all(x["asked"][0] == x["asked"][1] for s in S.steps for x in s["sessions"])
+        assert grown[0] == 2 and all(s["unread"] == 0 for s in S.steps)       # two generations left, each grown once
+        TS.Judge.ask_many = flaky([1, 1, 1])
+        stops(go("holes"), "in three tries")
+        assert not TS.Run(tmp / "holes").steps
+        TS.Judge.ask_many = whole
+        call(*go("holes"))
+        assert len(TS.Run(tmp / "holes").steps) == 6
+        # a picture per generation that Jev never answers: saved, and the checker lets the run go on
+        TS.Judge.ask_many = lambda self, qs, desc="ask": [None] * min(1, len(qs)) + whole(self, qs, desc)[1:]
+        call(*go("one-hole"))
+        S = TS.Run(tmp / "one-hole")
+        assert len(S.steps) == 6 and all(s["unread"] == 1 for s in S.steps) and all(ok for _, ok, _ in audit(tmp / "one-hole"))
+    finally:
+        TS.grow, TS.TASTE_ONE, TS.Judge.ask_many, TS.WAITS = real, words, whole, waits
 
 
 def test_one_taste_wording():
@@ -211,6 +306,8 @@ def test_one_taste_wording():
 
 if __name__ == "__main__":
     test_picture()
+    test_publish()
+    test_stops_itself()
     test_one_taste_wording()
     test_audit_catches()
     test_taste_search()

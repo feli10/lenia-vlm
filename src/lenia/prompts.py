@@ -767,7 +767,18 @@ TASTES = {
     112: 'I like bodies that bounce away from each other when they meet.',
 }
 # The `one` arm of scripts/taste_search.py: every agent has this taste (the criterion of the earlier searches, worded as a taste).
-TASTE_ONE = "I like worlds that are interesting as artificial life: rich structure or behavior, more like something alive."
+# The first wording gave 57 of 60 worlds an answer between 0.58 and 0.83, so it hardly told good from better. `scripts/taste_read.py words`
+# asked these seven about the same worlds (12-27) and took number 3 by a rule fixed beforehand; it was the only usable one. None names a look.
+TASTE_ONE_WORDS = {
+    1: "I like worlds that are interesting as artificial life: rich structure or behavior, more like something alive.",
+    2: "I like only the few worlds that are most interesting as artificial life. Most worlds I see are not.",
+    3: "I like worlds that are far more interesting as artificial life than the usual ones: richer structure, livelier behavior, closer to a living thing.",
+    4: "I like worlds that an expert on artificial life would pick out as a rare find.",
+    5: "I like worlds that could be mistaken for a film of a real living creature.",
+    6: "I like worlds that look truly alive, not just like a pattern.",
+    7: "I like worlds that would win a contest for the most interesting artificial life.",
+}
+TASTE_ONE = TASTE_ONE_WORDS[3]
 # TASTE_ABOUT tells the judge not to go by what is interesting in general, which would contradict that taste: the same text without it.
 TASTE_ABOUT_ONE = TASTE_ABOUT.replace("Judge only by that taste, not by what is good or interesting in general.", "Judge only by that taste.")
 TASTE_OPPOSITES = [(1, 5), (10, 11), (12, 13), (14, 15), (16, 17), (20, 21), (22, 23), (34, 35), (42, 44), (47, 48), (50, 51), (52, 53),

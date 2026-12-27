@@ -9,6 +9,7 @@ picture, so the picture is sent and billed once.
   python scripts/taste_read.py cards              # Felix's page of blind cards; no calls. Do these before `report`
   python scripts/taste_read.py report             # no calls; uses labels.json (his cards) if it is there
   python scripts/taste_read.py one                # Jev, about 1 cent: can the single taste of taste_search.py's `one` arm be used? (one())
+  python scripts/taste_read.py words              # Jev, about 1 cent: it couldn't, so which stricter wording can? (words())
 
 Worlds (runs/taste-read/key.json): the 40 films Felix labelled for change_ask.py, 18 more drawn at random (seed 20261229) from the
 regrown worlds nobody had judged, and the 2 spinners of change_read.py. 40 others are kept unused (`later`) to confirm on.
@@ -47,8 +48,8 @@ from PIL import Image
 import change_read as CR
 from lenia.config import REPO_ROOT, load
 from lenia.judge import JEV_USD_PER_TOKEN, AskQuery, Judge, load_env
-from lenia.prompts import (TASTE_ABOUT, TASTE_ABOUT_ONE, TASTE_ASK, TASTE_CLOSE, TASTE_CLOSE_OPTIONS, TASTE_ONE, TASTE_OPPOSITES, TASTE_VIEWS,
-                           TASTES)
+from lenia.prompts import (TASTE_ABOUT, TASTE_ABOUT_ONE, TASTE_ASK, TASTE_CLOSE, TASTE_CLOSE_OPTIONS, TASTE_ONE, TASTE_ONE_WORDS, TASTE_OPPOSITES,
+                           TASTE_VIEWS, TASTES)
 
 ROOT = REPO_ROOT / "runs" / "taste-read"
 FILMS_LABELS = REPO_ROOT / "runs" / "change-read" / "new40" / "labels.json"
@@ -389,16 +390,89 @@ def one(a) -> None:
     print("\n".join(L))
 
 
+def pick_quality(x, y, top: int = 30, k: int = 8, draws: int = 6000) -> tuple:
+    """Among the `top` worlds of a taste (by both readings), shown k at random: how good is the one with the best answer in one reading,
+    judged by the other? 0 = no better than a random one, 1 = the best there is. -> (that, how often the best answer is tied)."""
+    rng = np.random.default_rng(1)
+    L = np.array([rng.choice(np.argsort(-(x + y), kind="stable")[:top], k, replace=False) for _ in range(draws)])
+    n, out, tied = np.arange(draws), [], []
+    for a, b in ((x[L], y[L]), (y[L], x[L])):
+        best = (a + rng.random(a.shape) * 1e-6).argmax(1)
+        out.append((b[n, best] - b.mean(1)).mean() / max((b.max(1) - b.mean(1)).mean(), 1e-9))
+        s = np.sort(a, 1)
+        tied.append((s[:, -1] == s[:, -2]).mean())
+    return float(np.mean(out)), float(np.mean(tied))
+
+
+def words(a) -> None:
+    """`one` said "not good enough" (12-27): the single taste repeats its order of the worlds (0.94) but squeezes it: nearly every world gets
+    0.6 to 0.83, and among the better half the best of 8 is tied 4 times in 10. In the search that arm would choose with a blunt tool, and
+    taste_audit.py would stop it for ties. So: the same taste in stricter words, all asked together about the same 60 worlds, plain and
+    mirrored, 120 requests.
+    The rule (ours, before the run; it never looks at WHICH worlds a wording likes). A wording is usable if
+      - it ranks the worlds alike both times: >= 0.8, as `one` asked;
+      - it is still the same taste: its order agrees with the first wording's: >= 0.6;
+      - among its better half, its pick of 8 is at least as good as the lower quarter of the 100 tastes' (pick_quality);
+      - there the best answer is tied at most 1 time in 4 (the audit stops a run at 0.4).
+    The usable one with the best pick wins. None usable: stop and rethink, don't loosen this."""
+    out = Path(a.out)
+    d = np.load(ROOT / "films.npz")
+    key = json.loads((ROOT / "key.json").read_text())["worlds"]
+    about = TASTE_ABOUT_ONE.replace("{VIEW}", TASTE_VIEWS["plain"])
+    q = [{f"w{i}": {"type": "noul", "instructions": TASTE_ASK.replace("{T}", t)} for i, t in (z[::-1] if back else z)}
+         for z in [list(TASTE_ONE_WORDS.items())] for back in (False, True)]
+    qs = []
+    for film, w in zip(d["plain"], key):
+        t = np.stack([tile(f, w["crop"]) for f in film])
+        qs += [AskQuery(CR.strip(x, d["digits"], [0, 1, 2, 3, 4]), about, k) for x, k in zip((t, t[:, :, ::-1]), q)]
+    usd = 7.5e-5 + (len(TASTE_ONE_WORDS) - 1) * 85 * JEV_USD_PER_TOKEN   # one question about one picture, and about 85 tokens per further question
+    print(f"{len(qs)} requests, estimated ${len(qs) * usd:.3f} on Jev (cap --max-usd {min(a.max_usd, 0.05)})", file=sys.stderr)
+    if a.dry_run:
+        print(json.dumps({"about": about, "questions": q[0]}, indent=1))
+        return
+    out.mkdir(parents=True, exist_ok=True)
+    cfg = load(a.config)
+    load_env(REPO_ROOT / ".env")
+    judge = Judge(a.judge, {**cfg["judges"]["defaults"], **cfg["judges"][a.judge], "est_cost_per_call_usd": usd * (a.judge != "fake"),
+                            "max_run_usd": min(a.max_usd, 0.05)}, out / "words_cache.sqlite", yes=True)
+    r = judge.ask_many(qs, "wordings of the one taste")
+    if any(x is None for x in r):
+        sys.exit(f"{sum(x is None for x in r)} requests failed: run the same command again, the others are cached")
+    p = {i: np.array([x[f"w{i}"] for x in r]).reshape(-1, 2).T for i in TASTE_ONE_WORDS}
+    P = table(ROOT)[3]
+    need = float(np.percentile([pick_quality(P["main1"][t], P["main2"][t])[0] for t in IDS], 25))
+    (out / "words.json").write_text(json.dumps({"judge": a.judge, "model": judge.model, "spent_usd": judge.cache.total_cost(), "words": TASTE_ONE_WORDS,
+                                                "about": about, "answers": {i: x.tolist() for i, x in p.items()}, "need": need}))
+    L = [f"# Which wording of the single taste can Jev use? ({judge.model}, ${judge.cache.total_cost():.4f})", "",
+         f"| | order alike twice (0.8) | like wording 1 (0.6) | pick among its better half ({need:.2f}) | tied there (at most 0.25) | answers | usable |",
+         "|---|---|---|---|---|---|---|"]
+    ok = {}
+    for i, (x, y) in p.items():
+        same, like, (good, tied) = rho(x, y), rho(x + y, p[1][0] + p[1][1]), pick_quality(x, y)
+        fine = same >= 0.8 and like >= 0.6 and good >= need and tied <= 0.25
+        if fine:
+            ok[i] = good
+        L.append(f"| {i} | {same:.2f} | {like:.2f} | {good:.2f} | {tied:.2f} | {(x + y).min() / 2:.2f} to {(x + y).max() / 2:.2f} | {'yes' if fine else 'no'} |")
+    if (out / "one.json").exists():
+        alone = np.array(json.loads((out / "one.json").read_text())["answers"])
+        L += ["", f"Wording 1 asked alone and asked with the others: answers differ by {np.abs(alone - p[1]).mean():.3f} on average, order alike {rho(alone.mean(0), p[1].mean(0)):.2f}."]
+    L += [""] + [f"{i}. {t}" for i, t in TASTE_ONE_WORDS.items()] + [""]
+    best = max(ok, key=ok.get) if ok else None
+    L.append(f"**Take wording {best}.** Paste this to Claude." if best else "**None is usable. Paste this to Claude; don't start the `one` arm.**")
+    (out / "words.md").write_text("\n".join(L) + "\n")
+    print("\n".join(L))
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("cmd", choices=["ask", "cards", "report", "one"])
+    p.add_argument("cmd", choices=["ask", "cards", "report", "one", "words"])
     p.add_argument("--out", default=str(ROOT))
     p.add_argument("--judge", default="jev")
     p.add_argument("--config", default=None)
     p.add_argument("--max-usd", type=float, default=0.25)
     p.add_argument("--dry-run", action="store_true")
     a = p.parse_args()
-    {"ask": ask, "cards": cards, "report": report, "one": one}[a.cmd](a)
+    {"ask": ask, "cards": cards, "report": report, "one": one, "words": words}[a.cmd](a)
 
 
 if __name__ == "__main__":
