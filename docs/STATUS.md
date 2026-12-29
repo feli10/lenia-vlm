@@ -1,58 +1,106 @@
-# Where lenia-vlm stands (2026-10-30)
+# Where lenia-vlm stands (2026-12-28)
 
-Felix's plans and results live in a claude.ai project; this is the shareable summary. Numbers are from saved runs
-in `runs/` (Felix's Drive), not in this repo.
+Felix's plans and full results live in a claude.ai project; this is the shareable summary. Numbers come from saved runs in `lenia-runs/` (Felix's
+Google Drive), not from this repo. Most rest on one run per method and one human rater (Felix), so read them as leads, not findings.
 
-## The setup
-MaCE-Lenia worlds (mass-conserving Lenia, 160 x 160, three channels) evolve under MAP-Elites with 4 islands and a
-surprise archive. Every world regrows from the same smoothed-noise start, so a genome is a rule set and the picture
-is a 2x2 filmstrip of four snapshots (`lenia.mace.picture`, 644 px).
+**The aim:** something worth a paper on using AI models to search for artificial-life worlds. There are three leads. Only the second is active.
 
-- **Jev** (TypeSafe's pairwise decision model, ~$0.0001 a duel) drives everything frequent: map entry (a
-  complexity duel), surprise detection, goal steering.
-- **A generative VLM** (Gemini, or open weights via OpenRouter) is called rarely: to name what is new in a world
-  and to review an expedition halfway.
-- **Luna** (OpenAI's decisions model) and Felix's blind ratings are held-out judges; they never drive search.
-- A hand-coded texture rule (`lenia.mace.texture`) throws out grid-noise worlds, the main loophole.
+| Lead | State |
+|---|---|
+| 1. Mimic a real biological process | **stuck**: no idea yet that clearly improves on the baseline |
+| 2. Picbreeder with cellular automata | **active**: the measure now works; next is a second and larger try |
+| 3. AI agents searching richer worlds (more kinds of matter) | **idea**: no search designed or run |
 
-## What works
-- MAP-Elites with islands keeps many lineages alive (1 → 15 seed lineages vs a single map); held-out Luna
-  preferred later elites over earlier ones (33 of 43 in v1).
-- The Jev surprise duel agrees with Felix's "is something unusual here?" ratings well enough to fill an archive
-  of stepping stones. It also works on 484-px pictures; the complexity duel only partly does, so it stays at 644.
+## The shared setup
+- **Worlds:** MaCE-Lenia, a Lenia in which matter moves but is never created or lost. 160 x 160 grid, three kinds of matter drawn red, green and blue,
+  nine kernels (the rules for how one kind reacts to another). A world is a set of rules grown from the same starting noise.
+- **Jev** (TypeSafe): a cheap decision model that answers questions about pictures. It can't write.
+- **CLIP, SigLIP2, DINOv2:** models that turn pictures into points, so that similar pictures lie close together. Used to measure.
+- **ASAL** (Automated Search for Artificial Life, Kumar et al. 2024): the main benchmark. Its *target search* evolves a world toward a prompt, its
+  *illumination* collects worlds that look as different as possible. No judge in either.
 
-## Stage 1 (current): goal-directed expeditions from surprising worlds
-Triggers are the most surprising world per lineage. Each one gets a goal and a 10-step expedition (32 mutants a
-step, Jev judges goal progress against the start, with a complexity floor). The arms differ only in who writes the
-goal: **L** samples it from a fixed library, **N** has a VLM write it, **NR/NS** add one VLM review halfway.
+## Lead 1: mimic a biological process (stuck)
+**Goal:** give the system a clip of something living and evolve a world that does the same. The test case is a sea urchin embryo dividing from 2 to 4 cells.
 
-- Arm L, three designs in a row: Luna's end-vs-start scores barely moved (attain ~0.57, complexity ~0.53).
-- **Main finding: goal features are barely heritable.** Each step picks a child about 0.25 above the children's
-  mean, but the next generation's mean gains about 0.006. Gentler mutation helps (scale 0.3 without ring edits
-  keeps 36% of children within 0.1 of the parent's goal score, vs 14% at the base search's 3.0), but because
-  every world regrows from noise, a tiny rule change still gives a different world. Expeditions act more like a
-  local search around the trigger than a climb.
-- Next: arm N v3, then Felix rates N vs L per trigger. A Stage 2 candidate: let children continue from their
-  parent's final state ("world inheritance") instead of regrowing from noise.
+**Baseline:** ASAL's target search with the clip's frames as the target. It matched the look and not the process: the world never divides.
 
-## New directions (meeting 2026-10-30, Felix, Sam, Tim)
-Simpler tests that give an objective signal and help tune hyperparameters (mutation scale, mutants per step,
-number of steps, picture settings), alongside the full VLM run:
+**Tried since, one run each. None made a body divide:**
 
-1. **CLIP-targeted search.** Sweep a set of text prompts; for each, evolve toward the prompt and check whether
-   the result matches it in CLIP space. CLIP similarity is an objective score (as in ASAL's supervised target),
-   unlike Jev's preferences. Not in the repo yet: `lenia.embed` has DINOv2 only.
-2. **Larger structures.** Zoom out (a bigger world, possibly a longer run) and see whether larger structures
-   appear, e.g. groups of bodies rather than single ones. The world size is a parameter (`--size` in
-   `mace_qd.py`).
-3. **A "which is noisier?" minimizer.** Add a Jev duel asking which world is noisier, minimize it, and see how
-   it changes evolution (it might replace or back up the hand-coded texture rule). The prompt goes in
-   `lenia/prompts.py`.
+| What was rewarded | What came out |
+|---|---|
+| CLIP similarity (baseline) | the look: colour and texture |
+| CLIP plus getting the order right | the best Lenia run on order, but by breaking into beads |
+| pixels | a blurry haze |
+| pixels, normalised | one still, cell-shaped mass |
+| the same plus order | it moves, but doesn't divide |
+| Jev choosing which world copies the clip better | settles into two joined bright spots and holds; by CLIP it ends further from the clip than it started |
+| ASAL's neural cellular automaton instead of Lenia, pixels / CLIP | a blur / one body that gets brighter |
+
+**Useful along the way:** Jev counts the embryo's cells correctly (20 of 20 scored frames), which CLIP and pixel counters couldn't do. That
+count has not been used to steer a search, or checked on our own worlds. ASAL's own "one cell to two cells" figure was reproduced in kind, at about half the effect.
+
+**What might unstick it (untested):** a score that rewards the event (one body becoming two) and not the picture, such as Jev's count, or starting the
+Lenia search from the clip's first frame. The neural automaton did start there and still didn't divide.
+
+## Lead 2: Picbreeder with cellular automata (active)
+**Idea:** after Earle et al. 2026 (Sam's Picbreeder paper). Many cheap Jev agents, each with its own taste, breed worlds and build on each other's finds.
+
+**First try (12-27):** 100 sessions (one agent's visit each) and 6,464 worlds per run, about $1 of Jev in total. Felix compared the results blind:
+
+| 100 tastes against | more varied | more worth keeping |
+|---|---|---|
+| one shared taste | 27 of 30 | 26 of 30 |
+| random picking | 13 of 30 | 12 of 30 |
+
+- Many tastes prevent the collapse onto a few families that a single judge causes. They did **not** beat random picking.
+- **It was a small test:** each taste bred once, and published worlds were only 1.65 sessions of breeding away from a random start. Sam's runs had 2,000
+  sessions. So the idea isn't settled either way.
+- By DINOv2 the crowd was more varied than random picking, which Felix didn't see, and ASAL's illumination, with no judge, was more varied than the crowd.
+
+**Now: is there a measure we can trust?** `scripts/beyond_random.py` asks whether a search is more varied than random picking with the same number of
+worlds (the covering radius from Sam's paper, on five moments of each world, so that change counts too) and whether it holds better examples of everyday
+things (his Semantic Recall). It passed all its checks with
+known answers (12-28), so it can be used. On the first crowd: **not** ahead of two random runs on looks or on better examples, **narrowly ahead (1.5 to 1.9%)
+on how variously its worlds change**. Felix, blind, saw something in 12 of 16 of the crowd's most unusual worlds and 8 of 16 of random's, so the extra variety
+isn't junk. One start only, so not a finding yet.
+
+**Next, not agreed yet:** a larger crowd of about 500 sessions, with a shared goal, tastes that come back for several sessions, and newer worlds on
+offer. It needs its own random run of the same size. Open question: which goal. Everyday objects seem to fit these worlds poorly.
+
+## Lead 3: AI agents in richer worlds (idea)
+**Idea:** add more kinds of matter, which adds kernels by itself (4 kinds need 16, 6 need 36). At some point nobody can build such a world by hand and random
+search may stop working, but many agents can try tens of thousands of times.
+
+**Outline so far:** name a behaviour, let an agent pick the closest world from a random pool, then build toward the behaviour one new kind of matter at a
+time. A first target Felix likes is a cycle: a body shoots off parts, they roam, merge, and it shoots again. A tool that takes a described sequence
+of behaviours and finds a world doing something like it could be a paper by itself.
+
+**Known so far**, from small free checks (ten starting worlds, no Jev):
+- A fourth kind can join without wrecking the old body: 19 of 20 stay recognisable when it pushes back weakly, 7 of 20 when it pushes back fully.
+- Random worlds with more kinds showed no sign of more parts with different jobs.
+
+**Open:** how the search would work (one layer at a time or all together), how to check a behaviour without the search gaming the check, and whether three
+kinds of matter can already do the target. That last one is the fair opponent.
+
+## Set aside
+- **One judge steering one search** (October and November: Jev in MAP-Elites, goal-steered expeditions with Gemini). In the full run no stage clearly
+  raised Felix's interest, though the tests were small. An earlier hill climber did (11 of 12 against its starting worlds), then went flat, and it was
+  never compared with random picking.
+- **Word library** (December): a world for every noun, or for names Gemini gives. Breeding toward words helped little; naming finished worlds
+  gave about as many confirmed words.
+- **Behaviour as the thing to search for:** from stills, Jev can tell that something splits or merges, but not rotation, arms or churning, and it sees
+  too many reactions when a world is disturbed.
+
+## What these runs taught us
+- **Random worlds are a strong opponent here,** probably because matter can't vanish. Always compare with random picking at the same number of worlds.
+- **A search takes the easiest way to its score.** Matching pictures gives the look, not the event.
+- **A model that judges "does this fit the description?" is more reliable than one asked "is this interesting?"** On interest in these
+  worlds, Jev agreed with Felix no better than a coin.
+- **Worlds are chaotic:** regrow them on the same kind of machine, or details differ.
+- **One failed test doesn't settle an idea.** Say whether something failed or was too small to tell.
 
 ## Running things
-- `scripts/mace_qd.py run` starts from scratch; its `--judge fake --embed-model fake` dry run takes about 30 s on a
-  CPU. The real runs use a GPU (Colab: `colab/mace.ipynb`).
-- Most other scripts read earlier runs from `runs/`; ask Felix for the folders you need.
-- Using your own VLM: `src/lenia/describe.py` explains it (one method per provider). A new pairwise judge goes in
-  `src/lenia/judge.py` (`_call` per backend) plus an entry under `judges:` in `configs/lenia.yaml`.
-- Vertex Gemini is unavailable on Felix's Google project for now; use OpenRouter or your own provider.
+- GPU runs are on Colab: `colab/library.ipynb` (word library, crowd, yardstick; section 14 is the current one) and `colab/mace.ipynb` (older runs and lead 1).
+- Lead 1: `asal_target.py`, `nca_target.py`, `gif_target.py`, `count_judge.py`. Lead 2: `taste_read.py`, `taste_search.py`, `taste_audit.py`,
+  `beyond_random.py`. Lead 3 has no code here yet. The README's table covers the shared code in `src/lenia/`.
+- Every script's docstring lists its commands and an offline dry run. Most read earlier runs from `runs/`; ask Felix for the folders you need.

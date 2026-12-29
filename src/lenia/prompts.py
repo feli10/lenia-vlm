@@ -781,6 +781,17 @@ TASTE_ONE_WORDS = {
 TASTE_ONE = TASTE_ONE_WORDS[3]
 # TASTE_ABOUT tells the judge not to go by what is interesting in general, which would contradict that taste: the same text without it.
 TASTE_ABOUT_ONE = TASTE_ABOUT.replace("Judge only by that taste, not by what is good or interesting in general.", "Judge only by that taste.")
+# Candidates for the goal that all agents of a second crowd would share (12-29; scripts/goal_read.py). A and B: Claude's words after Felix's "something you can
+# describe"; C: Felix's words. Asked in the form of a taste. The two JUNK lines are not goals: they show whether Jev can see what must not win.
+GOALS = {
+    "A": "I like it when something happens that could be described in one sentence.",
+    "B": "I like it when one thing turns into a different thing.",
+    "C": "I like something that is representative of an object or phenomenon.",
+}
+GOAL_JUNK = {
+    "fades": "I like worlds that mostly just fade or smooth out.",
+    "speckle": "I like worlds that are mostly speckle or noise.",
+}
 TASTE_OPPOSITES = [(1, 5), (10, 11), (12, 13), (14, 15), (16, 17), (20, 21), (22, 23), (34, 35), (42, 44), (47, 48), (50, 51), (52, 53),
                    (54, 55), (57, 58), (59, 60), (66, 67), (101, 102), (105, 106), (107, 108), (109, 110)]
 
