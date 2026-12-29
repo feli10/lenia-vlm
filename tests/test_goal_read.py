@@ -84,6 +84,42 @@ def test_goal_read(tmp_path=None):
         except SystemExit:
             continue
         raise AssertionError("a broken line was accepted")
+    junk_part(out, res, n)
+
+
+def junk_part(out: Path, res: dict, n: int) -> None:
+    """Junk page: only worlds that weren't on the first page, plus the lowest and highest child of each litter; the verdict follows the clicks."""
+    rng = np.random.default_rng(2)
+    res["answers"].update(speckle=[(rng.permutation(n) / n).tolist()] * 2, fades=[[0.] * n] * 2)
+    kids = [i / 16 for i in range(16)]
+    res["siblings"].update(speckle=[kids] * 2, fades=[[0.] * 16] * 2)
+    (out / "answers.json").write_text(json.dumps(res))
+    first = set(range(20))
+    (out / "page_key.json").write_text(json.dumps({"deck": sorted(first)}))              # pretend that the first page was small: 40 worlds are left
+    call("junk-page", "--out", out)
+    k = json.loads((out / "junk_key.json").read_text())
+    assert not set(k["new"]) & first and len(k["new"]) + len(first) == n and k["pairs"] == [[n, n + 7], [n + 8, n + 15]]
+    html = (out / "junk_page.html").read_text()
+    assert "/*" not in html and html.count("data:image/webp") == len(set(k["deck"])) == len(k["new"]) + 4
+    assert "pick(\\''+c+'\\')" in html                                           # the quotes in the script are still escaped (a slip here kills the page)
+    for w in ("answers", "sibling", "score", "litter"):
+        assert w not in html
+    s = np.concatenate([GR.junk_score(res["answers"]), GR.junk_score(res["siblings"])])
+    cut = np.median(s[k["new"]])
+
+    def verdict(f) -> str:
+        call("junk-report", "--out", out, "--labels", "Junk page: " + " ".join(f"{i + 1}{f(i, w)}" for i, w in enumerate(k["deck"])))
+        return (out / "junk_report.md").read_text()
+    good = verdict(lambda i, w: "s" if s[w] > cut else "o")
+    assert "**Confirmed" in good and "1.00 of the time" in good and "the junk one had the higher score" in good
+    assert "**Dropped" in verdict(lambda i, w: "f" if s[w] < cut else "o")
+    assert "**Nothing is decided: 0 junk" in verdict(lambda i, w: "o")
+    assert "repeats came out the same" in verdict(lambda i, w: ("s" if s[w] > cut else "o") if i < len(k["deck"]) - 5 else ("o" if s[w] > cut else "s"))
+    try:
+        call("junk-report", "--out", out, "--labels", "Junk page: 1o 2s")
+    except SystemExit:
+        return
+    raise AssertionError("a broken line was accepted")
 
 
 if __name__ == "__main__":

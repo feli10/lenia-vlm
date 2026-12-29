@@ -30,6 +30,18 @@ reword; a goal that misses only `true`, and by one tick, is a near miss, not a f
 the same, nothing is decided.
 Limits: one rater, ten worlds a goal. A pass is worth something, a miss is weak. A pass says that Jev's favourites among very different worlds fit the
 sentence. It does not say that a crowd with this goal beats random picking, or stays varied: one shared taste did not.
+
+Follow-up (12-29, 13:00, after the result: no goal usable, but Felix called 30 of 57 worlds junk and Jev's two junk lines seemed to see it).
+Does that hold on worlds he hasn't ticked? No calls: Jev has answered for them already.
+  python scripts/goal_read.py junk-page
+  python scripts/goal_read.py junk-report --labels "Junk page: 1o 2s 3f ..."
+Junk score = the larger of Jev's speckle answer and 0.36 x its fades answer. The 0.36 was chosen on the 57 ticked worlds (score there 0.85), before the
+page existed. Page: the 52 worlds not on the first page, and from each of the 10 litters the child with the lowest and the one with the highest score;
+one click each (something / speckle / fades), 5 repeats.
+Marks, on the 52: how often a junk world scores above a good one (0.5 = guessing). 0.75 or more: confirmed. Below 0.65: dropped. Between: undecided.
+Simulated with 45% junk: guessing reaches 0.75 in 0.2% of cases, a true 0.80 in 79%, a true 0.85 in 96%. Fewer than 4 of 5 repeats the same, or fewer
+than 8 worlds of either kind: nothing is decided. The litters are described only: 10 pairs can't decide, but choosing among siblings is the real use.
+Limits: one rater; the 52 are what no goal's favourites, partners or the random draw took, and 20 of them he saw on 12-26 (other question).
 """
 from __future__ import annotations
 
@@ -53,6 +65,8 @@ FILMS = REPO_ROOT / "runs" / "change-read" / "new40"
 ASKED = {**GOALS, **GOAL_JUNK}
 TOP, RANDOM, REPEATS = 10, 20, 5
 AHEAD, FAIR, SAME = 2, 0.5, 12
+FADES = 0.36                                                             # weight of "fades" in the junk score (docstring, follow-up)
+JUNK_SAY = {"o": "Something: it is representative of an object or phenomenon.", "s": "Junk: it is mostly speckle or noise.", "f": "Junk: it mostly just fades or smooths out."}
 SAY = {"a": "Something happens that I could describe in one sentence.", "b": "One thing turns into a different thing.",
        "c": "It is representative of an object or phenomenon.", "f": "Junk: it mostly just fades or smooths out.", "s": "Junk: it is mostly speckle or noise.", "-": "None of these."}
 
@@ -131,6 +145,14 @@ def partners(fav: list, x: np.ndarray, chg: np.ndarray) -> list:
     return [got[i] for i in range(len(fav))]
 
 
+def loop(t: np.ndarray) -> str:
+    import base64
+    import io
+    im, b = [Image.fromarray(x) for x in t], io.BytesIO()
+    im[0].save(b, "WEBP", save_all=True, append_images=im[1:], duration=[450] * 4 + [1100], loop=0, quality=80, method=4)
+    return "data:image/webp;base64," + base64.b64encode(b.getvalue()).decode()
+
+
 def page(a) -> None:
     out = Path(a.out)
     if (out / "page_key.json").exists() and not a.force:
@@ -150,12 +172,6 @@ def page(a) -> None:
     deck += [int(i) for i in rng.choice(deck[:len(deck) // 2], REPEATS, replace=False)]                # they come back at the end, from the first half
     (out / "page_key.json").write_text(json.dumps({"deck": deck, "repeats": REPEATS, "sets": sets}, indent=1))
 
-    def loop(t: np.ndarray) -> str:
-        import base64
-        import io
-        im, b = [Image.fromarray(x) for x in t], io.BytesIO()
-        im[0].save(b, "WEBP", save_all=True, append_images=im[1:], duration=[450] * 4 + [1100], loop=0, quality=80, method=4)
-        return "data:image/webp;base64," + base64.b64encode(b.getvalue()).decode()
     (out / "page.html").write_text(PAGE.replace("/*WORLDS*/", json.dumps({i: loop(tiles[i]) for i in use})).replace("/*DECK*/", json.dumps(deck))
                                    .replace("/*SAY*/", json.dumps(SAY)).replace("/*KEY*/", json.dumps(f"goal-page-{out.name}")))
     print(f"{len(use)} worlds and {REPEATS} repeats. Open {out / 'page.html'}; don't open page_key.json or answers.json before it's done.")
@@ -249,9 +265,91 @@ def report(a) -> None:
     print("\n".join(L))
 
 
+JUNK_PAGE = """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Something or junk?</title>
+<style>body{font:17px/1.45 system-ui,sans-serif;max-width:860px;margin:0 auto;padding:20px;background:#fff;color:#111}#r{display:flex;gap:24px;flex-wrap:wrap;align-items:flex-start;margin-top:12px}
+#r img{width:min(380px,92vw);border-radius:8px;background:#000}#q{flex:1;min-width:280px}button{font:inherit;padding:12px 16px;margin:6px 0;border:1px solid #999;border-radius:8px;background:#fff;color:#111;cursor:pointer}
+#q button{display:block;width:100%;text-align:left}button.on{background:#e3effc;border-color:#1560bd}textarea{width:100%;height:110px;font:14px monospace}
+@media(prefers-color-scheme:dark){body,button{background:#181818;color:#eee}button.on{background:#16304d}}</style>
+<div id="n"></div><div id="r"><img id="i" alt="five moments of one world"><div id="q"></div></div><div id="d"></div><button id="b" onclick="back()">Back</button>
+<script>
+const W=/*WORLDS*/,D=/*DECK*/,S=/*SAY*/,KEY=/*KEY*/,$=x=>document.getElementById(x),C=Object.keys(S);let i=0,A=[];
+try{const s=JSON.parse(localStorage.getItem(KEY)||'null');if(s&&s.D===JSON.stringify(D)){A=s.A;i=s.i}}catch(e){}
+function keep(){try{localStorage.setItem(KEY,JSON.stringify({D:JSON.stringify(D),A:A,i:i}))}catch(e){}}
+function show(){const end=i>=D.length;$('r').style.display=end?'none':'';$('b').style.display=i?'':'none';$('d').innerHTML='';
+if(end){$('n').textContent='Done. Copy this line into the chat:';$('d').innerHTML='<textarea readonly onclick="this.select()"></textarea>';$('d').firstChild.value='Junk page: '+A.map((x,k)=>(k+1)+x).join(' ');return}
+$('n').textContent=(i+1)+' of '+D.length+'. Pick what fits best: click, or press 1, 2 or 3.';$('i').src=W[D[i]];
+$('q').innerHTML=C.map((c,k)=>'<button class="'+(A[i]===c?'on':'')+'" onclick="pick(\\''+c+'\\')">'+(k+1)+'. '+S[c]+'</button>').join('')+'<p>Five moments of one world, 300 steps apart, in a loop.</p>'}
+function pick(c){if(i>=D.length)return;A[i]=c;i++;keep();show()}
+function back(){if(i)i--;keep();show()}
+document.addEventListener('keydown',e=>{if(!e.repeat&&!e.metaKey&&!e.ctrlKey&&C['123'.indexOf(e.key)])pick(C['123'.indexOf(e.key)])});
+show();
+</script>"""
+
+
+def junk_score(ans: dict) -> np.ndarray:
+    return np.maximum(np.mean(ans["speckle"], 0), FADES * np.mean(ans["fades"], 0))
+
+
+def junk_page(a) -> None:
+    out = Path(a.out)
+    if (out / "junk_key.json").exists() and not a.force:
+        sys.exit("junk_key.json exists (Felix's clicks refer to it); --force makes a new page")
+    res, seen = json.loads((out / "answers.json").read_text()), set(json.loads((out / "page_key.json").read_text())["deck"])
+    key, tiles, _ = worlds()
+    par, kids = litters()
+    if [k["id"] for k in key] != res["ids"] or par != res["litter"]:
+        sys.exit("answers.json is about other worlds than key.json")
+    n, s = len(key), junk_score(res["siblings"])
+    new = [i for i in range(n) if i not in seen]
+    own = [[i for i, p in enumerate(par) if p == q] for q in dict.fromkeys(par)]
+    pairs = [[n + min(o, key=lambda i: s[i]), n + max(o, key=lambda i: s[i])] for o in own]              # numbers from n on are siblings
+    rng = np.random.default_rng(1230)
+    deck = [int(i) for i in rng.permutation(new + sum(pairs, []))]
+    deck += [int(i) for i in rng.choice(deck[:len(deck) // 2], REPEATS, replace=False)]
+    (out / "junk_key.json").write_text(json.dumps({"deck": deck, "repeats": REPEATS, "worlds": n, "new": new, "pairs": pairs}, indent=1))
+    show = [int(x) for x in rng.permutation(len(set(deck)))]                                            # the numbers in the page's code say nothing
+    name = dict(zip(sorted(set(deck)), show))
+    (out / "junk_page.html").write_text(JUNK_PAGE.replace("/*WORLDS*/", json.dumps({name[i]: loop(tiles[i] if i < n else kids[i - n]) for i in sorted(name)}))
+                                        .replace("/*DECK*/", json.dumps([name[i] for i in deck])).replace("/*SAY*/", json.dumps(JUNK_SAY)).replace("/*KEY*/", json.dumps(f"junk-page-{out.name}")))
+    print(f"{len(new)} worlds, {len(pairs)} pairs of siblings and {REPEATS} repeats. Open {out / 'junk_page.html'}; don't open junk_key.json before it's done.")
+
+
+def junk_report(a) -> None:
+    out = Path(a.out)
+    res, pk = json.loads((out / "answers.json").read_text()), json.loads((out / "junk_key.json").read_text())
+    if a.labels:
+        text, n = a.labels.strip(), len(pk["deck"])
+        if not re.fullmatch(r"Junk page:(\s+\d+[osf])+", text) or [int(x[:-1]) for x in text.split()[2:]] != list(range(1, n + 1)):
+            sys.exit(f'paste the whole line from the page ({n} worlds): --labels "Junk page: 1o 2s ..."')
+        (out / "junk_labels.txt").write_text(text + "\n")
+    if not (out / "junk_labels.txt").exists():
+        sys.exit("no clicks yet: --labels with the line from the page")
+    T = [x[-1] for x in (out / "junk_labels.txt").read_text().split()[2:]]
+    main, s = len(T) - pk["repeats"], np.concatenate([junk_score(res["answers"]), junk_score(res["siblings"])])
+    say = dict(zip(pk["deck"][:main], T))
+    same = sum((say[w] == "o") == (t == "o") for w, t in zip(pk["deck"][main:], T[main:]))
+    bad, good = [i for i in pk["new"] if say[i] != "o"], [i for i in pk["new"] if say[i] == "o"]
+    r = TR.auc(s[bad], s[good]) if bad and good else float("nan")
+    v = (f"Nothing is decided: only {same} of {pk['repeats']} repeats came out the same." if same < 4 else
+         f"Nothing is decided: {len(bad)} junk and {len(good)} good worlds, 8 of each needed." if min(len(bad), len(good)) < 8 else
+         "Confirmed: Jev's junk score holds on new worlds." if r >= 0.75 else "Dropped: it doesn't hold on new worlds." if r < 0.65 else "Undecided: between the two marks.")
+    half = sorted(pk["new"], key=lambda i: s[i])[:len(pk["new"]) // 2]
+    split = [(lo, hi) for lo, hi in pk["pairs"] if (say[lo] == "o") != (say[hi] == "o")]
+    L = [f"# Does Jev see Felix's junk on new worlds? (goal_read.py junk-report; {res['model']}, no calls)", "", f"**{v}**", "",
+         f"- A junk world scores above a good one {r:.2f} of the time (0.75 confirmed, below 0.65 dropped).",
+         f"- Repeats the same: {same} of {pk['repeats']}. Junk: {len(bad)} of {len(pk['new'])} new worlds ({sum(say[i] == 's' for i in bad)} speckle, {sum(say[i] == 'f' for i in bad)} fades).",
+         f"- Junk in the half with the lowest score: {sum(say[i] != 'o' for i in half)} of {len(half)}; in the other half: {len(bad) - sum(say[i] != 'o' for i in half)} of {len(pk['new']) - len(half)} (described only).", "",
+         "## Siblings (described only)", "",
+         f"{len(split)} of {len(pk['pairs'])} pairs were split; in {sum(say[hi] != 'o' for _, hi in split)} of those the junk one had the higher score. Both good: {sum(say[lo] == say[hi] == 'o' for lo, hi in pk['pairs'])}; both junk: {sum(say[lo] != 'o' and say[hi] != 'o' for lo, hi in pk['pairs'])}.", "",
+         "| litter | lowest score | Felix | highest score | Felix |", "|---|---|---|---|---|"]
+    L += [f"| {res['litter'][lo - pk['worlds']]} | {s[lo]:.2f} | {say[lo]} | {s[hi]:.2f} | {say[hi]} |" for lo, hi in pk["pairs"]]
+    (out / "junk_report.md").write_text("\n".join(L) + "\n")
+    print("\n".join(L))
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("cmd", choices=["ask", "page", "report"])
+    p.add_argument("cmd", choices=["ask", "page", "report", "junk-page", "junk-report"])
     p.add_argument("--out", default=str(ROOT))
     p.add_argument("--judge", default="jev", choices=["jev", "fake"])
     p.add_argument("--config", default=None)
@@ -260,7 +358,7 @@ def main() -> None:
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--force", action="store_true")
     a = p.parse_args()
-    {"ask": ask, "page": page, "report": report}[a.cmd](a)
+    {"ask": ask, "page": page, "report": report, "junk-page": junk_page, "junk-report": junk_report}[a.cmd](a)
 
 
 if __name__ == "__main__":
