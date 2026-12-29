@@ -101,26 +101,51 @@ def read_run(path: Path, name: str) -> tuple:
         sys.exit(f"{path} is not finished: {len(steps)} of {want} generations. Run it again, it resumes")
     worlds, at = [], {}
     for s in steps:
-        bred = {}
-        if s["gen"]:
-            for x in s["sessions"]:                                    # a session's children this generation have the world it was at as parent
-                bred.setdefault(at[x["n"]], []).append(x["n"])
-        kids = {}
-        for w in s["worlds"]:
-            kids.setdefault(w["parent"], []).append(w)
-        for par, ws in kids.items():
-            who = [None] if par is None else bred.get(par, [])
-            if not who or len(ws) != len(who) * a["children"] and par is not None:
-                sys.exit(f"{path}: {len(ws)} children of {par} in round {s['round']}, generation {s['gen']}, for sessions {who}")
-            for k, w in enumerate(ws):                                 # two sessions at one parent have a litter each, in session order
-                worlds.append({"id": w["id"], "session": -1 if par is None else who[k // a["children"]], "round": s["round"], "parent": par,
-                               "root": w["root"], "noise": w["noise"], "rule": w["rule"], "file": f"r{s['round']:02d}_g{s['gen']}"})
+        of = sessions_of(s, at, a["children"], path)
+        for w, n in zip(s["worlds"], of):                              # in the file's order, which is also the pictures' order
+            worlds.append({"id": w["id"], "session": n, "round": s["round"], "parent": w["parent"], "root": w["root"], "noise": w["noise"], "rule": w["rule"],
+                           "file": f"r{s['round']:02d}_g{s['gen']}"})
+        mine = {w["id"]: n for w, n in zip(s["worlds"], of)}
         for x in s["sessions"]:
+            if s["gen"] and x["world"] != at[x["n"]] and mine.get(x["world"]) != x["n"]:
+                sys.exit(f"{path}: session {x['n']} went on from {x['world']}, which is not among its own children (round {s['round']}, generation {s['gen']})")
             at[x["n"]] = x["world"]
     n = sum(w["session"] >= 0 for w in worlds)
     if n != a["sessions"] * a["gens"] * a["children"]:
         sys.exit(f"{path}: {n} bred worlds, not {a['sessions'] * a['gens'] * a['children']}")
     return st, worlds
+
+
+def sessions_of(s: dict, at: dict, children: int, path) -> list:
+    """The session of each world of one step, in the file's order; -1 for the starting worlds. A session's children have the world it was at as their parent.
+    Two sessions at the same world have a litter each, in session order, and other litters can lie between them."""
+    who, seen, out = {}, {}, []
+    for x in s["sessions"] if s["gen"] else ():
+        who.setdefault(at[x["n"]], []).append(x["n"])
+    for w in s["worlds"]:
+        p = w["parent"]
+        k = seen[p] = seen.get(p, -1) + 1
+        if p is None:
+            out.append(-1)
+        elif k // children >= len(who.get(p, ())):
+            sys.exit(f"{path}: {w['id']} is one child of {p} too many (round {s['round']}, generation {s['gen']})")
+        else:
+            out.append(who[p][k // children])
+    short = [p for p, n in who.items() if seen.get(p, -1) + 1 != len(n) * children]
+    if short:
+        sys.exit(f"{path}: children of {short[0]} are missing (round {s['round']}, generation {s['gen']})")
+    return out
+
+
+def same_order(path: Path, worlds: list) -> None:
+    """Every picture file holds the worlds of its step file, in that order. Checked for the whole run before anything is scored."""
+    files = {}
+    for w in worlds:
+        files.setdefault(w["file"], []).append(w["id"])
+    for f, ids in files.items():
+        with np.load(path / "frames" / f"{f}.npz") as d:
+            if [str(i) for i in d["ids"]] != ids:
+                sys.exit(f"{path}/frames/{f}.npz does not hold the worlds of its step file, in that order")
 
 
 def drawn(path: Path, worlds: list):
@@ -183,6 +208,10 @@ def score(a) -> None:
     if set(runs) - set(ARMS):
         sys.exit(f"--run NAME=folder, NAME one of {', '.join(ARMS)}")
     S = {k: read_run(Path(p), k) for k, p in runs.items()}
+    for k, (_, ws) in S.items():
+        if not (out / f"set_{k}.npz").exists():
+            same_order(Path(runs[k]), ws)
+            print(f"{k}: files checked", file=sys.stderr, flush=True)
     info = json.loads((out / "runs.json").read_text()) if (out / "runs.json").exists() else {}
     for k, (st, ws) in S.items():                                      # what the comparison leans on, against every run scored so far
         rules = [hashlib.sha1(json.dumps(w["rule"], sort_keys=True).encode()).hexdigest()[:12] for w in ws]

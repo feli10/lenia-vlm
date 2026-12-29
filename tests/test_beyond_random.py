@@ -115,6 +115,20 @@ def test_nouns():
     assert m[0, 1] and m[1, 0] and not m.diagonal().any() and (m == m.T).all()
 
 
+def test_sessions_of():
+    """Sessions 1 and 3 breed the same world, with another litter between them (as in the first round of crowd2-s4)."""
+    ws = [{"id": f"k{i}", "parent": p} for i, p in enumerate(["a", "a", "b", "b", "c", "c", "b", "b"])]
+    s = {"round": 0, "gen": 1, "worlds": ws, "sessions": [{"n": n} for n in range(4)]}
+    at = {0: "a", 1: "b", 2: "c", 3: "b"}
+    assert BR.sessions_of(s, at, 2, "x") == [0, 0, 1, 1, 2, 2, 3, 3]
+    for bad in (ws[:-1], ws + [{"id": "k8", "parent": "b"}], ws[:-1] + [{"id": "k8", "parent": "z"}]):
+        try:
+            BR.sessions_of({**s, "worlds": bad}, at, 2, "x")
+            raise AssertionError("should have stopped")
+        except SystemExit:
+            pass
+
+
 # ---------- made-up searches at full size ----------
 
 DIMS = 40
