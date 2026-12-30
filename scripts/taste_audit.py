@@ -158,10 +158,12 @@ def audit(run: Path) -> list:
                 fail("mutation", f"generation {g}: strength {scale:.2f}, should be {plan:.2f}")
     if changed and not 0.4 < np.mean(changed) < 0.6:
         fail("mutation", f"{np.mean(changed):.0%} of kernels change, should be half")
-    if rings:
+    if rings and not a.get("rings"):
         fail("mutation", f"{rings} ring edits, should be none")
+    if a.get("rings") and len(changed) > 500 and not 0.04 < rings / len(changed) < 0.11:      # a quarter of the half that changes, less the edits without effect: 7%
+        fail("mutation", f"{rings / len(changed):.1%} of kernels had a ring edit, should be about 7%")
     ends = [np.std(drift[g]) / 0.01 for g in drift if len(drift[g]) > 100]
-    say("mutation", f"strength {ends[0]:.2f} to {ends[-1]:.2f} measured, no ring edits" if ends else "too few worlds to measure")
+    say("mutation", f"strength {ends[0]:.2f} to {ends[-1]:.2f} measured, {f'{rings} ring edits, as asked' if a.get('rings') else 'no ring edits'}" if ends else "too few worlds to measure")
     if judged:
         for (r, g), (shown, blank) in said.items():                   # the search doesn't save more holes than this
             if len(blank) > max(1, 0.01 * len(shown)):

@@ -81,6 +81,12 @@ def test_full_size():
     assert len(pl) == OU.TRIES and min(OU.seen_in(pl)) >= 4
 
 
+def copied(a: Path, b: Path) -> Path:
+    shutil.copytree(a, b)
+    (b / "set_strong.npz").unlink()
+    return b
+
+
 def setup(tmp: Path) -> list:
     like_run(tmp / "full")
     st = json.loads((tmp / "full" / "state.json").read_text())
@@ -175,6 +181,25 @@ def whole_path(tmp: Path, base: list) -> None:
             assert want in (out / "report.md").read_text(), want
     finally:
         OU.versus, OU.planted, OU.far_kinds = vs, pl, fk
+
+    # random picking with illumination's mutation: only that and the seed may differ
+    dry = ["--like", tmp / "illum", "--judge", "fake", "--gens", 2, "--children", 3, "--sessions", 8, "--at-once", 4, "--show", 2, "--tastes", "4,11,28,47,51,88,91,94", "--arm", "none"]
+    call(TS, "run", "--out", tmp / "strong", "--seed", 3, "--mutation", "illumination", *dry)
+    got = json.loads((tmp / "strong" / "state.json").read_text())["args"]
+    assert got["sched"] == [3., 3.] and got["rings"] == 1. and "rings" not in json.loads((tmp / "none" / "state.json").read_text())["args"]
+    call(OU, "mutation", "--out", out, "--strong", tmp / "strong", "--fm", "fake", "--mixes", 10)
+    assert (out / "mutation.json").exists() and "By the marks" in (out / "mutation.md").read_text().replace("by the marks", "By the marks")
+    stops("mutation and its --seed only", OU, "mutation", "--out", copied(out, tmp / "outside2"), "--strong", tmp / "none", "--fm", "fake")
+    stops("was made from", OU, "mutation", "--out", out, "--strong", tmp / "none", "--fm", "fake")
+    was = OU.versus, OU.Outside.kinds
+    try:
+        for n, p, want in ((12, .01, "mutation is enough"), (12, .2, "Open"), (9, .01, "Open"), (6, .01, "alone doesn't do it")):
+            OU.Outside.kinds = lambda self, has, members=None, n=n: list(range(n))
+            OU.versus = lambda *a, p=p: {"p": p, "a": 1, "b": 0, "out_a": 3, "out_b": 2, "all": {"a": 3, "b": 2}}
+            call(OU, "mutation", "--out", out, "--strong", tmp / "strong", "--fm", "fake", "--mixes", 1)
+            assert want in (out / "mutation.md").read_text(), want
+    finally:
+        OU.versus, OU.Outside.kinds = was
 
     # damage it must notice
     d = tmp / "other"

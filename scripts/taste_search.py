@@ -168,17 +168,17 @@ def picture(frames: np.ndarray, crop: list, mirror: bool = False) -> np.ndarray:
     return CR.strip(t[:, :, ::-1] if mirror else t, DIGITS, [0, 1, 2, 3, 4])
 
 
-def scale_at(g: int, gens: int) -> float:
-    return SCHED[0] * (SCHED[1] / SCHED[0]) ** ((g - 1) / max(gens - 1, 1))
+def scale_at(g: int, gens: int, sched=SCHED) -> float:
+    return sched[0] * (sched[1] / sched[0]) ** ((g - 1) / max(gens - 1, 1))
 
 
 def litter(parent: dict, g: int, salt: int, a: dict) -> list:
     """The children of a world in generation g: the same ones whoever breeds it, unless salt differs."""
     rng = np.random.default_rng([a["seed"], 877, g, salt, zlib.crc32(parent["id"].encode())])
-    s, out = scale_at(g, a["gens"]), []
+    s, out = scale_at(g, a["gens"], a.get("sched", SCHED)), []
     par = Rule.from_dict(parent["rule"])
     for _ in range(a["children"]):
-        m = mutate(par, rng, s, 0.0)
+        m = mutate(par, rng, s, a.get("rings", 0.0))
         m.flow = "mace"
         m.beta = float(np.clip(par.beta * np.exp(rng.normal(0, 0.1 * min(1.0, s / 3.0))), 0.5, 4.0))
         out.append(m)
@@ -289,6 +289,8 @@ def start_state(a) -> dict:
     st = {"args": {"arm": a.arm, "starts": a.starts.split(",") if a.starts else None, "sessions": None if a.starts else a.sessions,
                      "tastes": tastes, "gens": a.gens, "children": a.children, "show": a.show, "at_once": a.at_once, "seed": a.seed,
                      "judge": a.judge, "sched": list(SCHED)}, "settings": s, "like": str(a.like)}
+    if getattr(a, "mutation", "sessions") == "illumination":                 # 12-29: the same strength in every generation, ring edits as often as there
+        st["args"].update(sched=[s["mut_scale"], s["mut_scale"]], rings=1.0)
     return {**st, "texts": texts_of(st["args"])}
 
 
@@ -328,7 +330,7 @@ def run(a) -> None:
     rounds = plan(g)
     n_all = sum(map(len, rounds))
     print(f"{n_all} sessions of {g['gens']} generations x {g['children']} children, at most {n_all * g['gens'] * g['children']:,} new "
-          f"worlds; mutation {SCHED[0]} to {SCHED[1]}; {ea.warmup + ea.render} steps, {ea.size} px, grid noise above {ea.max_texture}; "
+          f"worlds; mutation {g.get('sched', SCHED)[0]} to {g.get('sched', SCHED)[1]}{' with ring edits' if g.get('rings') else ''}; {ea.warmup + ea.render} steps, {ea.size} px, grid noise above {ea.max_texture}; "
           f"judge: {g['judge'] if judged else 'none'}, about ${n_all * g['gens'] * g['children'] * CALL_USD * judged:.2f}, stops at "
           f"${a.max_usd}; {len(R.steps)} generations done already", file=sys.stderr)
     done = {(s["round"], s["gen"]) for s in R.steps}
@@ -818,6 +820,7 @@ def main() -> None:
     r.add_argument("--at-once", type=int, default=AT_ONCE, help="search: sessions run together")
     r.add_argument("--rounds", type=int, default=None, help="search: pause after this many rounds; the run is the same, and goes on when run again")
     r.add_argument("--seed", type=int, default=1)
+    r.add_argument("--mutation", default="sessions", choices=["sessions", "illumination"], help="illumination: as strong as in the --like run, with ring edits (12-29)")
     r.add_argument("--judge", default="jev", choices=["jev", "fake"])
     r.add_argument("--max-usd", type=float, default=0.3, help="hard cap on this run's Jev spend, across resumes (a search needs about 0.8)")
     r.add_argument("--backend", default="numpy")

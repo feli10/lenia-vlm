@@ -82,8 +82,10 @@ and don't invent. **This says nothing about hand-offs,** where the next agent ha
 first crowd's longest chains (3 to 5 hand-offs) some worlds do turn into something else. Most chains there were only 1 or 2 long. Untested.
 
 **Next (Felix, 12-29): beat random picking *and* find something outside what ASAL's illumination finds.** Being outside illumination proves nothing alone, since
-random worlds probably are too. So `scripts/outside.py` counts kinds of world that neither finds with the same number of worlds. First on finished runs, to
-test the count (built, not run yet). Then a crowd closer to Sam's setup, beside random picking and illumination from the same starting worlds.
+random worlds probably are too. So `scripts/outside.py` counts kinds of world that neither finds with the same number of worlds. First on finished
+runs, 6,464 worlds each from the same start: the count passes its checks. **The first crowd has no more kinds of its own than random picking** (2 against 0, 4 against
+2). **Illumination has 23 that neither random run has,** so it is the harder opponent. It also mutates harder than the other searches, so whether its way of
+choosing or the mutation does it is open. Then a crowd closer to Sam's setup, beside random picking and illumination from the same starting worlds.
 
 ## Lead 3: AI agents in richer worlds (idea)
 **Idea:** add more kinds of matter, which adds kernels by itself (4 kinds need 16, 6 need 36). At some point nobody can build such a world by hand and random
@@ -119,7 +121,7 @@ kinds of matter can already do the target. That last one is the fair opponent.
 - **One failed test doesn't settle an idea.** Say whether something failed or was too small to tell.
 
 ## Running things
-- GPU runs are on Colab: `colab/library.ipynb` (word library, crowd, yardstick, pilot; section 16 is the current one) and `colab/mace.ipynb` (older runs and lead 1).
+- GPU runs are on Colab: `colab/library.ipynb` (word library, crowd, yardstick, pilot; section 17 is the current one) and `colab/mace.ipynb` (older runs and lead 1).
 - Lead 1: `asal_target.py`, `nca_target.py`, `gif_target.py`, `count_judge.py`. Lead 2: `taste_read.py`, `taste_search.py`, `taste_audit.py`,
   `beyond_random.py`, `goal_read.py`, `breed_pays.py`, `breed_audit.py`, `outside.py`. Lead 3 has no code here yet. The README's table covers the shared code in `src/lenia/`.
 - Every script's docstring lists its commands and an offline dry run. Most read earlier runs from `runs/`; ask Felix for the folders you need.

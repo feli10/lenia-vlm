@@ -8,6 +8,8 @@ place: the worlds of the first random run and of illumination.
   python scripts/outside.py report --out RUNS/outside-s4                                                                                     # minutes, no GPU
   Offline dry run: python3 tests/test_outside.py (made-up models and worlds). No judge calls anywhere, so no cost but Colab time.
 
+  python scripts/outside.py mutation --out RUNS/outside-s4 --strong RUNS/crowd2-none-s4-strong      # after `report`: is it illumination's mutation? (below)
+
 Which worlds. The crowd, one taste and two random runs were scored on 12-28 (beyond_random.py score; its set_*.npz are read, not made again). Illumination is
   new here: every world it bred in its first --upto simulations is grown again, drawn and embedded exactly as the others were. It saved only the worlds it kept
   (1,538 of 6,464); the others are rebuilt from the log, and every saved rule has to come out the same. The 64 starting worlds count as known to everyone.
@@ -35,6 +37,15 @@ illumination's own kinds.
 Limits: one start and one crowd run; kinds in the eyes of two picture models; sessions aren't quite independent; the number grows with the number of worlds and
 shrinks with the number of known ones, so it compares only searches of the same size seen from the same place. Illumination also mutates harder (3.0, with ring
 edits) than the sessions (2.0 to 0.8), so part of being outside it is the mutation. That doesn't touch crowd against random.
+
+MUTATION (12-29, after the first report: 23 kinds in looks that neither random run has for illumination, 4 for the crowd). Illumination mutates at 3.0 with ring edits,
+the sessions at 2.0 down to 0.8 without. So: random picking once more, the same in everything but illumination's mutation (taste_search.py run --mutation
+illumination). Marks, set before that run. Looks decide, in kinds that neither random run has:
+  12 or more (half of illumination's), and p 0.05 or less against each random run    the mutation is enough. The new crowd and its random twin use it
+  6 or fewer                                                                          the mutation alone doesn't do it; the crowd keeps the sessions' mutation. (Illumination also breeds one child
+                                                                                      at a time from 256 parents, so this isn't proof for its way of choosing)
+  anything else                                                                       open. Partly the mutation; talk
+How many of illumination's kinds are left once the strong random run is known too is reported beside it.
 
 Writes <out>: parts/ (illumination's worlds, their five moments at half size and their embeddings; a part counts once its file exists, so a stopped run goes on), info.json,
 result.json, report.md, look/ (pictures for Claude; Felix shouldn't open them, he may rate these worlds later).
@@ -428,6 +439,64 @@ def report(a) -> None:
         print(f"No pictures for Claude: {e}. The report is complete.", file=sys.stderr)
 
 
+def mutation(a) -> None:
+    out, path = Path(a.out), Path(a.strong)
+    info, f = json.loads((out / "info.json").read_text()), out / "set_strong.npz"
+    beyond = Path(info["beyond"])
+    if not f.exists():
+        st, ws = BR.read_run(path, "none")
+        old = json.loads((beyond / "runs.json").read_text())["none"]
+        now = {**{x: st["args"][x] for x in ("sessions", "gens", "children", "show", "at_once", "sched")}, **{x: v for x, v in st["settings"].items() if x != "sim_batch"}}
+        off = [k for k in now if k != "sched" and now[k] != old["settings"].get(k)]
+        if off or not st["args"].get("rings") or st["args"]["seed"] == old["seed"]:
+            sys.exit(f"{path} should differ from the first random run in its mutation and its --seed only" + (f", not in {', '.join(off)}" if off else ""))
+        BR.same_order(path, ws)
+        E, t0, order, Z = {k: BR.Quick(e, k) for k, e in embedders(a.fm, a.device).items()}, time.time(), [], {m: [] for m in MODELS}
+        for part, pics in BR.drawn(path, ws):
+            if part[0]["session"] < 0:
+                BR.same_pictures(Path(info["illum"]), part, pics[:, 0, -1])
+            for m, z in BR.embed(E, pics).items():
+                Z[m].append(z.astype(np.float16))
+            order += part
+            if len(order) % 800 < 80:
+                print(f"{len(order):,} of {len(ws):,} worlds, {time.time() - t0:.0f} s", file=sys.stderr, flush=True)
+        AI.save_npz(f, ids=np.array([w["id"] for w in order]), session=np.array([w["session"] for w in order]), noise=np.array([w["noise"] for w in order]),
+                    where=np.array([w["file"] for w in order]), made_from=np.array(str(path)), **{m: np.concatenate(z) for m, z in Z.items()})
+    D, s, R = Data(out), np.load(f), ("none", "none2")
+    if str(s["made_from"]) != str(path):
+        sys.exit(f"{f} was made from {s['made_from']}")
+    ok = ~s["noise"] & (s["session"] >= 0)
+    D.view["strong"], D.session["strong"] = {m: BR.describe(s[m][ok].astype(np.float32)) for m in MODELS}, s["session"][ok]
+    D.ids["strong"], D.file["strong"], D.paths["strong"] = s["ids"][ok], s["where"][ok], str(path)
+    NAME["strong"], res, picks = "strong random", {}, {}
+    L = ["# Is it illumination's mutation?", "", f"Random picking with illumination's mutation: {int(ok.sum()):,} bred worlds, {np.mean(s['noise']):.0%} speckled (random 1: {np.mean(np.load(beyond / 'set_none.npz')['noise']):.0%})."]
+    for v in VIEWS:
+        reach = {m: reach_of(D.view["none"][m][v], D.view["none2"][m][v]) for m in MODELS}
+        own = lambda k, *more, m="siglip2": len(Outside(D.view[k][m][v], D.session[k], nearest(D.view[k][m][v], D.known(v, *R, *more, m=m)), reach[m]).kinds(np.ones(len(D.view[k][m][v]), bool)))      # noqa: B023, E731
+        n = {k: own(k) for k in ("strong", "illum", "crowd", "one")}
+        t = {o: versus(D.side("strong", v), D.side(o, v), D.known(v, ref), reach["siglip2"], a.mixes, 5) for ref, o in (R, R[::-1])}
+        x = res[v] = {"kinds": n, "clip": {k: own(k, m="clip") for k in ("strong", "illum")}, "against": t, "illum_left": own("illum", "strong"), "strong_left": own("strong", "illum")}
+        L += ["", f"## {v.capitalize()}", "", "| Kinds that neither random run has | |", "|---|---|", *[f"| {NAME[k]} | **{c}** |" for k, c in n.items()], "",
+              *[f"- Against {NAME[o]}, seen from the other random run: {y['a']} kinds against {y['b']}, p {y['p']:.3f} (outside worlds {y['out_a']} against {y['out_b']}; with single oddities {y['all']['a']} against {y['all']['b']})." for o, y in t.items()],
+              f"- Illumination keeps {x['illum_left']} of its {n['illum']} when the strong random run is known too; the strong run keeps {x['strong_left']} of {n['strong']} when illumination is.",
+              f"- By CLIP: strong random {x['clip']['strong']}, illumination {x['clip']['illum']}."]
+        O = Outside(D.view["strong"]["siglip2"][v], D.session["strong"], nearest(D.view["strong"]["siglip2"][v], D.known(v, *R)), reach["siglip2"])
+        picks[v] = [("strong", i) for i in O.kinds(np.ones(int(ok.sum()), bool))[:12]]
+    n, sure = res["looks"]["kinds"]["strong"], all(y["p"] <= LEVEL for y in res["looks"]["against"].values())
+    res["verdict"] = "mutation" if n >= 12 and sure else "choosing" if n <= 6 else "open"
+    L += ["", "## What it says, by the marks set beforehand", "", {"mutation": "**The mutation is enough** to get to kinds the gentle random runs never reach. The new crowd and its random twin use it.",
+                                                                 "choosing": "**The mutation alone doesn't do it.** Look first whether the strong run's worlds are speckled or scattered (above). If not, the new crowd keeps the gentler mutation.",
+                                                                 "open": "**Open:** partly the mutation. Talk before choosing for the new crowd."}[res["verdict"]]]
+    (out / "mutation.json").write_text(json.dumps(res, indent=1))
+    (out / "mutation.md").write_text("\n".join(L) + "\n")
+    print("\n".join(L))
+    try:
+        for v, x in picks.items():
+            sheet(D, x, f"strong_{v}.png")
+    except OSError as e:
+        print(f"No pictures for Claude: {e}. The report is complete.", file=sys.stderr)
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -443,8 +512,14 @@ def main() -> None:
     r = sub.add_parser("report")
     r.add_argument("--out", required=True)
     r.add_argument("--mixes", type=int, default=MIXES)
+    m = sub.add_parser("mutation")
+    m.add_argument("--out", required=True)
+    m.add_argument("--strong", required=True, help="random picking with illumination's mutation")
+    m.add_argument("--mixes", type=int, default=MIXES)
+    m.add_argument("--fm", default="real", choices=["real", "fake"])
+    m.add_argument("--device", default=None)
     a = p.parse_args()
-    {"score": score, "report": report}[a.cmd](a)
+    {"score": score, "report": report, "mutation": mutation}[a.cmd](a)
 
 
 if __name__ == "__main__":
