@@ -174,6 +174,32 @@ def snap_names(out: Path) -> list:
 
 # ---------- run ----------
 
+MOMENTS5 = (1200, 900, 600, 300, 0)                       # steps before the end: the five moments the other searches save (taste_search.MOMENTS)
+
+
+def evaluate5(rules: list, ea) -> list:
+    """evaluate, plus the five moments (12-30: for a fair count of what each search found, also of worlds thrown out at once). Same simulation, same numbers."""
+    from lenia import seeds
+    shape, total, out = (ea.size, ea.size), ea.warmup + ea.render, []
+    A0 = seeds.smooth_noise(ea.R, shape, 3, seed=ea.start_seed, size_r=3.0)
+    gap = min(ea.gap, total // (ME.FRAMES - 1))
+    four, five = [total - i * gap for i in reversed(range(ME.FRAMES))], [total - round(m * ea.render / 1200) for m in MOMENTS5]
+    for k in range(0, len(rules), ea.sim_batch):
+        rr = rules[k:k + ea.sim_batch]
+        b, A, at = backend.make_batch(rr, shape), backend.to_device(np.stack([A0] * len(rr))), {}
+        for t in range(1, total + 1):
+            A = b.step(A)
+            if t in four or t in five:
+                at[t] = backend.to_numpy(A).copy()
+        at.setdefault(0, np.stack([A0] * len(rr)))
+        for i in range(len(rr)):
+            first, last, m5 = at[four[0]][i], at[total][i], np.stack([at[t][i] for t in five])
+            mass, scale = max(float(last.sum()), 1e-9), max(float(np.percentile(m5, 99.5)), 1e-6)
+            out.append({"img": final_img(last), "bodies": QD.n_bodies(last), "motion": float(np.abs(last - first).sum() / mass),
+                        "texture": float(ME.texture(last)), "coverage": QD.coverage(last), "five": (np.clip(m5 / scale, 0, 1) * 255).astype(np.uint8)})
+    return out
+
+
 def run(a) -> None:
     out = Path(a.out)
     (out / "snapshots").mkdir(parents=True, exist_ok=True)
@@ -198,6 +224,12 @@ def run(a) -> None:
                        "budget": a.budget or FULL_SIMS, "snapshots": a.snapshots or "1344,6464,30464"},
               "settings": {k: getattr(ea, k) for k in keep_}, "like": str(a.like), "it": 0, "sims": 0,
               "history": [], "snaps": []}
+        if getattr(a, "starts", None):                   # 12-30: another search's starting worlds instead of the 64 seeds
+            st["starts"] = [w["rule"] for w in json.loads(Path(a.starts).read_text())["worlds"]]
+            other = json.loads((Path(a.starts).parent / "state.json").read_text())["settings"]
+            bad = [k for k in ("size", "R", "beta", "warmup", "render", "start_seed", "max_texture") if other[k] != st["settings"][k]]
+            if bad:
+                sys.exit(f"STOPPED: the search these starts come from grows its worlds differently ({', '.join(bad)}). Nothing was run.")
         ids, Z, T = [], np.zeros((0, 0), np.float32), np.zeros((0, TPX, TPX, 3), np.uint8)
     if getattr(a, "sim_batch", None):
         ea.sim_batch = a.sim_batch
@@ -214,13 +246,18 @@ def run(a) -> None:
         it, t0 = st["it"], time.time()
         rng = np.random.default_rng([ea.seed, 717, it])
         if it == 0:
-            rules = seed_rules(ea)
+            rules = [Rule.from_dict(r) for r in st["starts"]] if "starts" in st else seed_rules(ea)
             cands = [(f"s{i:03d}", r, None, i) for i, r in enumerate(rules)]
         else:
             pars = [ids[int(rng.integers(len(ids)))] for _ in range(C)]
             cands = [(f"i{it:04d}_{n:02d}", child_of(Rule.from_dict(members[p]["rule"]), rng, ea.mut_scale), p,
                       members[p]["root"]) for n, p in enumerate(pars)]
-        evs = evaluate([c[1] for c in cands], ea)
+        moments = st["args"].get("moments")
+        evs = (evaluate5 if moments else evaluate)([c[1] for c in cands], ea)
+        if moments:
+            (out / "moments").mkdir(exist_ok=True)
+            save_npz(out / "moments" / f"i{it:04d}.npz", ids=np.array([c[0] for c in cands]), frames=np.stack([e["five"] for e in evs]),
+                     texture=np.array([e["texture"] for e in evs]), parent=np.array([c[2] or "" for c in cands]), rule=np.array([json.dumps(c[1].to_dict()) for c in cands]))
         ok = [n for n, e in enumerate(evs) if not (ea.max_texture > 0 and e["texture"] > ea.max_texture)]
         imgs = np.stack([evs[n]["img"] for n in ok]) if ok else np.zeros((0, TPX, TPX, 3), np.uint8)
         z = clip.images(list(imgs)).astype(np.float32) if ok else np.zeros((0, max(Z.shape[1], 1)), np.float32)
@@ -785,6 +822,8 @@ def main() -> None:
     r.add_argument("--sim-batch", type=int, default=None, help="worlds simulated together (e.g. 128 on an L4 or A100)")
     r.add_argument("--init-seed", type=int, default=None, help="draw the 52 non-founder seeds with this seed instead of "
                    "the map's (12-16: a replicate from another start; the 12 founders stay)")
+    r.add_argument("--starts", default=None, help="a long_crowd.py run's starts.json: begin from its worlds instead of the 64 seeds (new runs only)")
+    r.add_argument("--moments", action="store_true", help="save five moments and the rule of every world, also of those thrown out (about 1 GB for 16,000)")
     t = sub.choices["atlas"]
     t.add_argument("--snap", default=None, help="snapshot name (default: the last)")
     t.add_argument("--grid", type=int, default=12)

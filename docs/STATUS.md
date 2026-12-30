@@ -1,4 +1,4 @@
-# Where lenia-vlm stands (2026-12-29)
+# Where lenia-vlm stands (2026-12-30)
 
 Felix's plans and full results live in a claude.ai project; this is the shareable summary. Numbers come from saved runs in `lenia-runs/` (Felix's
 Google Drive), not from this repo. Most rest on one run per method and one human rater (Felix), so read them as leads, not findings.
@@ -8,7 +8,7 @@ Google Drive), not from this repo. Most rest on one run per method and one human
 | Lead | State |
 |---|---|
 | 1. Mimic a real biological process | **stuck**: no idea yet that clearly improves on the baseline |
-| 2. Picbreeder with cellular automata | **active**: a pilot says breeding pays a little, but not clearly because of the tastes; a larger, Picbreeder-like crowd is planned |
+| 2. Picbreeder with cellular automata | **active**: a pilot says breeding pays a little, but not clearly because of the tastes; a larger, Picbreeder-like crowd is built |
 | 3. AI agents searching richer worlds (more kinds of matter) | **idea**: no search designed or run |
 
 ## The shared setup
@@ -84,8 +84,12 @@ first crowd's longest chains (3 to 5 hand-offs) some worlds do turn into somethi
 **Next (Felix, 12-29): beat random picking *and* find something outside what ASAL's illumination finds.** Being outside illumination proves nothing alone, since
 random worlds probably are too. So `scripts/outside.py` counts kinds of world that neither finds with the same number of worlds. First on finished
 runs, 6,464 worlds each from the same start: the count passes its checks. **The first crowd has no more kinds of its own than random picking** (2 against 0, 4 against
-2). **Illumination has 23 that neither random run has,** so it is the harder opponent. It also mutates harder than the other searches, so whether its way of
-choosing or the mutation does it is open. Then a crowd closer to Sam's setup, beside random picking and illumination from the same starting worlds.
+2). **Illumination has 23 that neither random run has,** so it is the harder opponent. Its stronger mutation alone doesn't explain that (12-30): random picking with
+the same mutation has 2. It does reach about twice as many outside worlds as gentle random picking, but scattered ones.
+
+**The longer crowd (built 12-30, not run yet).** `scripts/long_crowd.py`: 100 tastes, 500 visits, each one agent breeding 4 generations of 8 from a world that others may
+have worked on. Beside it the same with random choices, then illumination, all from the same 62 clean starting worlds, 16,000 bred worlds each. Two blind tests: are its
+worlds better than random picking's, and does it find worlds worth keeping that lie outside everything the other two bred? Not yet built: the scoring and the pages.
 
 ## Lead 3: AI agents in richer worlds (idea)
 **Idea:** add more kinds of matter, which adds kernels by itself (4 kinds need 16, 6 need 36). At some point nobody can build such a world by hand and random
@@ -121,7 +125,7 @@ kinds of matter can already do the target. That last one is the fair opponent.
 - **One failed test doesn't settle an idea.** Say whether something failed or was too small to tell.
 
 ## Running things
-- GPU runs are on Colab: `colab/library.ipynb` (word library, crowd, yardstick, pilot; section 17 is the current one) and `colab/mace.ipynb` (older runs and lead 1).
+- GPU runs are on Colab: `colab/library.ipynb` (word library, crowd, yardstick, pilot; section 18 is the current one) and `colab/mace.ipynb` (older runs and lead 1).
 - Lead 1: `asal_target.py`, `nca_target.py`, `gif_target.py`, `count_judge.py`. Lead 2: `taste_read.py`, `taste_search.py`, `taste_audit.py`,
-  `beyond_random.py`, `goal_read.py`, `breed_pays.py`, `breed_audit.py`, `outside.py`. Lead 3 has no code here yet. The README's table covers the shared code in `src/lenia/`.
+  `beyond_random.py`, `goal_read.py`, `breed_pays.py`, `breed_audit.py`, `outside.py`, `long_crowd.py`, `long_audit.py`. Lead 3 has no code here yet. The README's table covers the shared code in `src/lenia/`.
 - Every script's docstring lists its commands and an offline dry run. Most read earlier runs from `runs/`; ask Felix for the folders you need.
