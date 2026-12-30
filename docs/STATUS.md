@@ -1,4 +1,4 @@
-# Where lenia-vlm stands (2026-12-28)
+# Where lenia-vlm stands (2026-12-29)
 
 Felix's plans and full results live in a claude.ai project; this is the shareable summary. Numbers come from saved runs in `lenia-runs/` (Felix's
 Google Drive), not from this repo. Most rest on one run per method and one human rater (Felix), so read them as leads, not findings.
@@ -8,7 +8,7 @@ Google Drive), not from this repo. Most rest on one run per method and one human
 | Lead | State |
 |---|---|
 | 1. Mimic a real biological process | **stuck**: no idea yet that clearly improves on the baseline |
-| 2. Picbreeder with cellular automata | **active**: the measure now works; next is a second and larger try |
+| 2. Picbreeder with cellular automata | **active**: a pilot says breeding pays a little, but not clearly because of the tastes; a larger, Picbreeder-like crowd is planned |
 | 3. AI agents searching richer worlds (more kinds of matter) | **idea**: no search designed or run |
 
 ## The shared setup
@@ -64,8 +64,26 @@ known answers (12-28), so it can be used. On the first crowd: **not** ahead of t
 on how variously its worlds change**. Felix, blind, saw something in 12 of 16 of the crowd's most unusual worlds and 8 of 16 of random's, so the extra variety
 isn't junk. One start only, so not a finding yet.
 
-**Next, not agreed yet:** a larger crowd of about 500 sessions, with a shared goal, tastes that come back for several sessions, and newer worlds on
-offer. It needs its own random run of the same size. Open question: which goal. Everyday objects seem to fit these worlds poorly.
+**No shared goal found, but a usable filter (12-29).** Three wordings of a shared goal failed: Jev's favourites weren't Felix's. But Jev can tell which worlds are
+junk to Felix (speckle, or fading away): on 52 new worlds a junk one scored above a good one 84% of the time. 39 of the 64 random starting worlds are
+junk to him, and junk runs in families.
+
+**Pilot (12-29): does breeding pay if it goes on longer?** `scripts/breed_pays.py`: 30 agents, one taste each, 16 generations of 8, against the same agents
+choosing among random worlds nobody bred. Fit to the taste, by Jev, second looks only:
+
+| bred world minus | gain | 95% interval |
+|---|---|---|
+| the best of as many random worlds | +0.044 | +0.013 to +0.075 (really somewhat wider) |
+| the best of as many random worlds that pass the junk filter | +0.016 | -0.015 to +0.047 |
+
+So breeding pays, but it isn't shown that choosing by taste adds anything: children of a clean world mostly stay clean, and that alone helps. Felix, blind, found that
+the bred world fits better on 12 of 20 cards, the other on 4. With one taste, family lines keep the look of their starting world (looked at in six lines): they refine
+and don't invent. **This says nothing about hand-offs,** where the next agent has another taste, which is how Picbreeder is thought to find new things. In the
+first crowd's longest chains (3 to 5 hand-offs) some worlds do turn into something else. Most chains there were only 1 or 2 long. Untested.
+
+**Next (Felix, 12-29): beat random picking *and* find something outside what ASAL's illumination finds.** Being outside illumination proves nothing alone, since
+random worlds probably are too. So `scripts/outside.py` counts kinds of world that neither finds with the same number of worlds. First on finished runs, to
+test the count (built, not run yet). Then a crowd closer to Sam's setup, beside random picking and illumination from the same starting worlds.
 
 ## Lead 3: AI agents in richer worlds (idea)
 **Idea:** add more kinds of matter, which adds kernels by itself (4 kinds need 16, 6 need 36). At some point nobody can build such a world by hand and random
@@ -92,7 +110,8 @@ kinds of matter can already do the target. That last one is the fair opponent.
   too many reactions when a world is disturbed.
 
 ## What these runs taught us
-- **Random worlds are a strong opponent here,** probably because matter can't vanish. Always compare with random picking at the same number of worlds.
+- **Random worlds are a strong opponent here,** probably because matter can't vanish. Always compare with random picking at the same number of worlds, and
+  put random worlds through the same filter.
 - **A search takes the easiest way to its score.** Matching pictures gives the look, not the event.
 - **A model that judges "does this fit the description?" is more reliable than one asked "is this interesting?"** On interest in these
   worlds, Jev agreed with Felix no better than a coin.
@@ -100,7 +119,7 @@ kinds of matter can already do the target. That last one is the fair opponent.
 - **One failed test doesn't settle an idea.** Say whether something failed or was too small to tell.
 
 ## Running things
-- GPU runs are on Colab: `colab/library.ipynb` (word library, crowd, yardstick; section 14 is the current one) and `colab/mace.ipynb` (older runs and lead 1).
+- GPU runs are on Colab: `colab/library.ipynb` (word library, crowd, yardstick, pilot; section 16 is the current one) and `colab/mace.ipynb` (older runs and lead 1).
 - Lead 1: `asal_target.py`, `nca_target.py`, `gif_target.py`, `count_judge.py`. Lead 2: `taste_read.py`, `taste_search.py`, `taste_audit.py`,
-  `beyond_random.py`. Lead 3 has no code here yet. The README's table covers the shared code in `src/lenia/`.
+  `beyond_random.py`, `goal_read.py`, `breed_pays.py`, `breed_audit.py`, `outside.py`. Lead 3 has no code here yet. The README's table covers the shared code in `src/lenia/`.
 - Every script's docstring lists its commands and an offline dry run. Most read earlier runs from `runs/`; ask Felix for the folders you need.
