@@ -217,8 +217,9 @@ def audit(run: Path) -> list:
     if last and "frames" not in bad:
         F, ws = np.load(run / "frames" / f"r{last['round']:03d}_g{last['gen']}.npz")["frames"], last["worlds"]
         t = np.array([[texture(F[j, -1]), w["texture"]] for j, w in enumerate(ws)])
-        if t[:, 1].std() > 0.005 and np.corrcoef(t.T)[0, 1] < 0.9:
-            fail("frames", f"round {last['round']}, generation {last['gen']}: the pictures are not of the worlds they are saved under")
+        fit = np.corrcoef(t.T)[0, 1] if min(t.std(0)) > 0.005 else 1.0
+        if fit < 0.4:                                                         # mixed up: about 0. Right: 0.88 on the first real run (pictures cut off the brightest spots, so not 1)
+            fail("frames", f"round {last['round']}, generation {last['gen']}: the pictures are not of the worlds they are saved under (fit {fit:.2f})")
     say("frames", "every step has its pictures, and the newest belong to their worlds")
     return out
 

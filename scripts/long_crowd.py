@@ -326,6 +326,7 @@ def stops(R: Run) -> list:
 
 def tell(R: Run, judge) -> None:
     x = numbers(R)
+    print("\n".join(f"  {'ok    ' if ok else 'BROKEN'} {rule:10} {what}" for rule, ok, what in audit(R.out)))
     print("| | visits | published | children clean | grid noise | families | biggest family | visits deep, later half |\n|---|---|---|---|---|---|---|---|")
     for k, v in x.items():
         print(f"| {k} | {v['visits']} | {v['published']} | {v['clean']:.0%} | {v['noise']} | {v['families']} | {v['biggest']:.0%} | {v['depth_late']:.2f} |")
