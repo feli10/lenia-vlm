@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>World viewer</title>
+<link rel="icon" href="data:,">
+<meta name="description" content="Artificial life worlds found by different searches: browse them, run them live, and follow how each one evolved.">
+<style>
+:root{--bg:#1a1b1d;--bar:#232427;--line:#37393e;--ink:#ecebe8;--mute:#a3a4a9;--tile:#000;--ring:#fff;--kin:#8d8f96;--ok:#9fd3a8;--warn:#e7b66b}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+button,select{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--ring);outline-offset:2px}
+.app{display:grid;grid-template-columns:minmax(0,1fr) minmax(420px,600px);grid-template-rows:auto minmax(0,1fr);height:100vh}
+header{grid-column:1/-1;display:flex;gap:6px 22px;align-items:center;flex-wrap:wrap;padding:10px 20px;border-bottom:1px solid var(--line)}
+h1{font-size:16px;font-weight:650;margin:0}
+.tabs{display:flex;gap:4px;flex-wrap:wrap}
+.tabs button{padding:5px 12px;border-radius:6px;color:var(--mute)}
+.tabs button:hover{color:var(--ink)}
+.tabs button[aria-pressed=true]{background:var(--line);color:var(--ink)}
+.left{overflow:auto;padding:16px 20px 60px}
+.right{overflow:auto;padding:16px 20px 60px;border-left:1px solid var(--line)}
+.about{margin:0 0 10px;color:var(--mute);max-width:70ch}
+.tools{display:flex;gap:8px 18px;flex-wrap:wrap;align-items:center;margin:0 0 12px;color:var(--mute)}
+.tools select{background:var(--bar);border:1px solid var(--line);border-radius:6px;padding:4px 8px;color:var(--ink)}
+.tools label{display:flex;gap:7px;align-items:center}
+.grid{display:grid;gap:4px;min-width:600px}
+.t{display:block;width:100%;aspect-ratio:1;background-color:var(--tile);background-repeat:no-repeat;border-radius:4px;position:relative}
+.t:hover{outline:2px solid var(--kin);outline-offset:1px}
+.t.kin{outline:2px solid var(--kin);outline-offset:1px}
+.t.on{outline:2px solid var(--ring);outline-offset:1px}
+.t.junk{opacity:.35}
+/* compare */
+.cmp{display:grid;gap:0;min-width:560px}
+.cmp>div{padding:8px 10px;border-top:1px solid var(--line);min-width:0}
+.cmp>.h{border-top:0;position:sticky;top:-16px;background:var(--bg);z-index:2;padding-top:14px}
+.cmp .h b{display:block}
+.cmp .h span,.cell span{color:var(--mute);font-size:13px}
+.cell .row{display:grid;grid-template-columns:repeat(auto-fill,minmax(46px,1fr));gap:4px;margin-top:5px}
+.cell.none{display:grid;place-items:center;color:var(--mute);font-size:13px}
+.more{color:var(--mute);font-size:13px;text-decoration:underline;text-underline-offset:3px;margin-top:5px}
+/* stage */
+.stage{width:min(100%,52vh);margin:0 auto;position:relative;background:#000;border-radius:8px;overflow:hidden;aspect-ratio:1;touch-action:none}
+.stage canvas{width:100%;height:100%;display:block;cursor:none}
+.cursor{position:absolute;border:1.5px solid rgba(255,255,255,.75);border-radius:50%;pointer-events:none;transform:translate(-50%,-50%)}
+.stage .msg{position:absolute;inset:auto 0 0 0;padding:8px 12px;background:rgba(0,0,0,.65);font-size:13px}
+.facts{display:flex;gap:4px 18px;flex-wrap:wrap;color:var(--mute);font-variant-numeric:tabular-nums;font-size:13px;margin:8px 0 10px}
+.facts b{color:var(--ink);font-weight:600}
+.ctl{display:flex;gap:6px 10px;flex-wrap:wrap;align-items:center;margin-bottom:6px}
+.ctl label{display:flex;gap:8px;align-items:center;color:var(--mute);font-size:13px}
+.ctl>span{color:var(--mute);font-size:13px;width:44px}
+.seg{display:flex;border:1px solid var(--line);border-radius:7px;overflow:hidden}
+.seg button{padding:4px 11px;border-left:1px solid var(--line)}
+.seg button:first-child{border-left:0}
+.seg button[aria-pressed=true]{background:var(--ink);color:#111}
+.b{padding:4px 11px;border:1px solid var(--line);border-radius:7px}
+.b:hover,.seg button:not([aria-pressed=true]):hover{background:var(--bar)}
+.ctl input[type=range]{width:110px;accent-color:var(--ink)}
+h2{font-size:15px;font-weight:650;margin:16px 0 2px}
+.sub{color:var(--mute);font-size:13px;margin:0 0 8px}
+.path{display:flex;gap:10px;overflow-x:auto;padding:3px 3px 12px;align-items:stretch}
+.leg{flex:0 0 auto;background:var(--bar);border-radius:8px;padding:8px;display:flex;flex-direction:column;gap:6px;max-width:340px}
+.leg .steps{display:flex;gap:6px}
+.leg .t{width:64px}
+.leg .who{font-size:13px;color:var(--mute);text-align:left}
+.leg .who b{color:var(--ink);font-weight:600}
+.leg q{display:block;color:var(--ink);font-size:13px;line-height:1.35;quotes:"“" "”"}
+.leg.open{box-shadow:inset 0 0 0 1px var(--kin)}
+.brood{margin-top:10px;background:var(--bar);border-radius:8px;padding:12px}
+.brood .gen{display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:5px;margin-bottom:8px}
+.kid{position:relative}
+.kid i{display:block;text-align:center;font-style:normal;font-size:12px;color:var(--mute);font-variant-numeric:tabular-nums}
+.kid.pick .t{outline:2px solid var(--ok);outline-offset:1px}
+.kid.pick i{color:var(--ok)}
+.kid .t.on{outline-color:var(--ring)}
+.ask{color:var(--mute);font-size:13px;margin:6px 0 10px}
+.strip{display:flex;gap:10px;flex-wrap:wrap}
+.strip .t{width:64px}
+.strip figure{margin:0;width:96px;font-size:12.5px;color:var(--mute)}
+.strip figure .t{width:96px;margin-bottom:4px}
+.close{display:none}
+.fail{padding:20px;max-width:60ch}
+@media (max-width:980px){
+ .stage{width:min(100%,60vh)}
+ .app{display:block;height:auto}
+ .left,.right{overflow:visible;padding:14px}
+ .left{overflow-x:auto}
+ .right{position:fixed;inset:0;background:var(--bg);overflow:auto;border:0;z-index:5}
+ .right:not(.show){display:none}
+ .close{display:inline-block;margin-bottom:10px}
+ .cmp>.h{position:static}
+}
+@media (pointer:coarse){.cursor{display:none}}
+</style>
+</head>
+<body>
+<div class="app">
+  <header><h1>World viewer</h1><nav class="tabs" id="tabs" aria-label="Experiments"></nav></header>
+  <main class="left" id="left"><p class="about">Loading…</p></main>
+  <aside class="right" id="right" aria-label="The chosen world">
+    <button class="b close" id="close">Back to the gallery</button>
+    <div class="stage" id="stage"><canvas id="view" aria-label="Live simulation"></canvas><div class="cursor" id="cursor" hidden></div><div class="msg" id="msg" hidden></div></div>
+    <div class="facts" id="facts"></div>
+    <div class="ctl"><span>Play</span><button class="b" id="pause">Pause</button><button class="b" id="again" title="Back to the picture in the gallery">Restart</button><button class="b" id="born" title="From the starting state that all worlds share">From the beginning</button></div>
+    <div class="ctl"><span>Speed</span><div class="seg" id="speeds" role="group" aria-label="Speed"></div><div class="seg" id="chip" role="group" aria-label="Engine"><button data-c="0" aria-pressed="true" title="The same arithmetic as in the searches">Precise</button><button data-c="1" aria-pressed="false" title="Runs on the graphics chip: faster, but long runs turn out a little differently">Graphics chip</button></div></div>
+    <div class="ctl" id="brushrow"><span>Brush</span><div class="seg" id="brushes" role="group" aria-label="Brush"></div><label>Size <input type="range" id="size" min="3" max="45" value="12"></label></div>
+    <div class="ctl"><span>View</span><div class="seg" id="zoom" role="group" aria-label="View"><button data-z="0" aria-pressed="true">Whole world</button><button data-z="1" aria-pressed="false">Close-up</button></div></div>
+    <section id="story"></section>
+  </aside>
+</div>
+<script src="engine-mace.js"></script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id), D = {}, C = {};
+const el = (tag, o = {}, ...kids) => { const e = document.createElement(tag); for (const [k, v] of Object.entries(o)) { if (k === "class") e.className = v; else if (k === "text") e.textContent = v; else if (k.startsWith("on")) e[k] = v; else if (v !== null && v !== undefined && v !== false) e.setAttribute(k, v === true ? "" : v); } e.append(...kids.filter(k => k !== null && k !== undefined)); return e; };
+const get = async f => { const r = await fetch(f); if (!r.ok) throw new Error(`${f} is missing (${r.status})`); return r.json(); };
+const many = (n, one, more) => `${n.toLocaleString("en")} ${n === 1 ? one : more}`;
+let INDEX, tab = null, now = null, seen = 0;                               // now: {x: experiment, n: the world whose path is shown, at: the one that runs, kid}
+
+// ---------- world files ----------
+async function load(id) {
+  if (D[id]) return D[id];
+  const w = await get(`data/${id}/world.json`);
+  w.keptset = new Set(w.kept); w.at = new Map(w.worlds.map((v, n) => [v.id, n]));
+  w.worlds.forEach((v, n) => { v.way = []; for (let i = n; i >= 0; i = w.worlds[i].p) v.way.unshift(i); });
+  w.worlds.forEach((v, n) => { if (w.keptset.has(n)) for (let i = v.p; i >= 0; i = w.worlds[i].p) { (w.worlds[i].later = w.worlds[i].later || []).push(n); if (w.keptset.has(i)) break; } });
+  return D[id] = w;
+}
+const rules = x => x.rules || (x.rules = get(`data/${x.id}/rules.json`));
+const pictures = {};
+const picture = url => pictures[url] || (pictures[url] = fetch(url).then(r => { if (!r.ok) throw new Error(url + " is missing"); return r.blob(); }).then(b => createImageBitmap(b, { colorSpaceConversion: "none", premultiplyAlpha: "none" })));
+async function state(x, n) {                                               // the saved state as something an engine can draw into its own canvas
+  const S = x.engine.size, im = await picture(`data/${x.id}/s${Math.floor(n / x.pack)}.webp`), k = n % x.pack;
+  return ctx => ctx.drawImage(im, k * S, 0, S, S, 0, 0, S, S);
+}
+function sprite(e, url, across, rows, c, r) {
+  e.style.backgroundImage = `url(${url})`; e.style.backgroundSize = `${across * 100}% ${rows * 100}%`;
+  e.style.backgroundPosition = `${across > 1 ? c / (across - 1) * 100 : 0}% ${rows > 1 ? r / (rows - 1) * 100 : 0}%`; return e;
+}
+function thumb(x, n, more = {}) {
+  const [across, per] = x.sheet, k = Math.floor(n / per), j = n % per, rows = Math.ceil(Math.min(per, x.worlds.length - k * per) / across), w = x.worlds[n];
+  const e = el("button", { class: "t" + (w.junk ? " junk" : ""), title: w.id, "aria-label": `World ${w.id}`, "data-w": `${x.id}/${n}`, onclick: () => choose(x, n), ...more });
+  return sprite(e, `data/${x.id}/t${k}.webp`, across, rows, j % across, Math.floor(j / across));
+}
+
+// ---------- gallery ----------
+const look = { sort: {}, junk: {} };
+async function gallery(id) {
+  const x = await load(id), box = $("left"), junk = x.kept.filter(n => x.worlds[n].junk).length, sort = look.sort[id] || "like";
+  const order = { like: x.kept, made: [...x.kept].sort((a, b) => a - b), long: [...x.kept].sort((a, b) => x.worlds[b].way.length - x.worlds[a].way.length || a - b) };
+  for (const [k] of x.sorts) order[k] = [...x.kept].sort((a, b) => x.worlds[b][k] - x.worlds[a][k] || a - b);
+  const ids = order[sort].filter(n => !(look.junk[id] && x.worlds[n].junk));
+  const sel = el("select", { "aria-label": "Order", onchange: e => { look.sort[id] = e.target.value; gallery(id); } }, ...[["like", "Similar worlds together"], ["made", "In the order they were made"], ["long", "Longest path first"], ...x.sorts.map(([k, n]) => [k, n + " first"])].map(([v, t]) => { const o = el("option", { value: v, text: t }); o.selected = v === sort; return o; }));
+  const g = el("div", { class: "grid" }, ...ids.map(n => thumb(x, n))); g.style.gridTemplateColumns = `repeat(${x.columns},minmax(0,1fr))`;
+  box.replaceChildren(el("p", { class: "about", text: x.about }), el("div", { class: "tools" }, el("span", { text: many(ids.length, "world", "worlds") }), sel,
+    junk ? el("label", {}, (() => { const c = el("input", { type: "checkbox", onchange: e => { look.junk[id] = e.target.checked; gallery(id); } }); c.checked = !!look.junk[id]; return c; })(), `Hide junk (${junk})`) : null), g);
+  mark();
+}
+
+// ---------- compare ----------
+const opened = new Set();
+async function compareView(id) {
+  const c = C[id] || (C[id] = await get(`data/compare-${id}.json`)), X = await Promise.all(c.of.map(load)), box = $("left");
+  const t = el("div", { class: "cmp" }); t.style.gridTemplateColumns = `repeat(${X.length},minmax(0,1fr))`;
+  X.forEach((x, s) => t.append(el("div", { class: "h" }, el("b", { text: x.name }), el("span", { text: `${many(c.count[s], "world", "worlds")}. Reaches ${c.reached[s]} of ${c.kinds.length} kinds on equal samples` }))));
+  c.kinds.forEach((row, j) => row.forEach((ids, s) => {
+    if (!ids.length) { t.append(el("div", { class: "cell none", text: "none" })); return; }
+    const key = `${id}/${j}/${s}`, all = opened.has(key), few = all ? ids : ids.slice(0, 8);
+    t.append(el("div", { class: "cell" }, el("span", { text: `${(100 * ids.length / c.count[s]).toFixed(ids.length / c.count[s] < .1 ? 1 : 0)}% (${ids.length})` }), el("div", { class: "row" }, ...few.map(n => thumb(X[s], n))),
+      ids.length > 8 ? el("button", { class: "more", text: all ? "Show fewer" : `Show all ${ids.length}`, onclick: () => { all ? opened.delete(key) : opened.add(key); const y = box.scrollTop; compareView(id).then(() => { box.scrollTop = y; }); } }) : null));
+  }));
+  box.replaceChildren(el("p", { class: "about", text: `All worlds sorted into ${c.kinds.length} kinds of look by a picture model that none of the searches used. Each row is one kind, with its share of what each search kept; the most typical come first. Junk is left out. Equal samples are ${c.sample} worlds from each, because the searches kept different numbers.` }), t);
+  mark();
+}
+
+function open(k) {
+  tab = k; opened.clear();
+  document.querySelectorAll("#tabs button").forEach(b => b.setAttribute("aria-pressed", b.dataset.k === k));
+  $("left").scrollTop = 0;
+  const [what, id] = k.split(":"); return (what === "e" ? gallery(id) : compareView(id)).catch(fail);
+}
+function fail(e) { console.error(e); $("left").replaceChildren(el("div", { class: "fail" }, el("b", { text: "Something is missing. " }), String(e.message || e))); }
+
+function mark() {
+  document.querySelectorAll(".t.on,.t.kin").forEach(e => e.classList.remove("on", "kin"));
+  if (!now) return;
+  const x = now.x, kin = new Set([...x.worlds[now.n].way, ...x.worlds.flatMap((w, n) => w.way.includes(now.n) ? [n] : [])]);
+  document.querySelectorAll("#left .t").forEach(e => { const [i, n] = e.dataset.w.split("/"); if (i === x.id) { if (+n === now.n) e.classList.add("on"); else if (kin.has(+n)) e.classList.add("kin"); } });
+  document.querySelectorAll("#story .path .t").forEach(e => e.classList.toggle("on", !now.kid && +e.dataset.w.split("/")[1] === now.at));
+  document.querySelectorAll("#story .brood .t").forEach(e => e.classList.toggle("on", !!now.kid && e.title === now.kid.id));
+}
+
+// ---------- the live world ----------
+let engine = null, domain = null, paused = false, brush = null, size = 12, close = false;
+const press = (box, b) => box.querySelectorAll("button").forEach(x => x.setAttribute("aria-pressed", x === b));
+async function engineFor(x) {
+  if (engine && domain === x.domain) return engine;
+  if (!self.ENGINES[x.domain]) throw new Error(`There is no engine for ${x.domain} worlds yet`);
+  engine = await self.ENGINES[x.domain]($("view"), x.engine, tell); domain = x.domain;
+  $("speeds").replaceChildren(...engine.speeds.map(([n, v], i) => el("button", { text: n, "aria-pressed": String(i === 1), onclick: e => { press($("speeds"), e.target); engine.speed(v); } })));
+  $("brushes").replaceChildren(...engine.brushes.map(([k, n], i) => el("button", { text: n, "aria-pressed": String(i === 0), onclick: e => { press($("brushes"), e.target); brush = k; } })));
+  brush = engine.brushes.length ? engine.brushes[0][0] : null; $("brushrow").hidden = !brush; $("chip").hidden = !engine.chip;
+  if (engine.speeds.length) engine.speed(engine.speeds[1][1]);
+  return engine;
+}
+function tell(m) {
+  if (m.chip !== undefined) press($("chip"), $("chip").querySelector(`[data-c="${m.chip ? 1 : 0}"]`));
+  const grows = now && now.kid && m.step < now.x.step;
+  const msg = m.bad ? "This world broke down (its numbers went out of range). Restart it." : m.why ? (/no graphics|webgl|null/i.test(m.why) ? "The graphics chip can't be used here, so this is the precise engine." : m.why) : grows ? `Growing it from the beginning: step ${m.step.toLocaleString("en")} of ${now.x.step.toLocaleString("en")}` : "";
+  $("msg").textContent = msg; $("msg").hidden = !msg;
+  if (m.step === undefined) return;
+  $("facts").replaceChildren(...[["Step", m.step.toLocaleString("en")], ["Speed", paused ? "paused" : m.sps === null ? "…" : `${Math.round(m.sps)} steps/s`], ["Matter", `${(100 * m.matter).toFixed(Math.abs(m.matter - 1) < .0005 ? 0 : 1)}%`]].map(([k, v]) => el("span", {}, k + " ", el("b", { text: v }))), el("span", {}, "World ", el("b", { text: now.kid ? now.kid.id : now.x.worlds[now.at].id })));
+}
+function setPause(on) { paused = on; $("pause").textContent = on ? "Play" : "Pause"; if (engine) engine.pause(on); }
+function frame() { if (!engine || !now) return; const c = now.kid ? null : now.x.worlds[now.at].c, N = now.x.engine.size; engine.look(!c ? null : close ? [c[1], c[0], Math.min(N, c[2])] : [c[1], c[0], N]); }
+
+async function run(from0 = false) {                                        // (re)start the world that now.at or now.kid names
+  const me = ++seen, x = now.x, e = await engineFor(x);
+  if (now.kid) { if (me !== seen) return; frame(); e.show({ id: now.kid.id, rule: now.kid.rule }, null, 0, from0 ? 0 : x.step); }
+  else {
+    const n = now.at, [R, s] = await Promise.all([rules(x), from0 ? null : state(x, n)]);
+    if (me !== seen) return;                                               // another world was chosen meanwhile
+    frame(); e.show({ id: x.worlds[n].id, rule: R[n] }, s, from0 ? 0 : x.step);
+  }
+  if (paused) setPause(false);
+  mark();
+}
+const live = from0 => run(from0).catch(e => { console.error(e); $("msg").textContent = String(e.message || e); $("msg").hidden = false; });
+
+function choose(x, n) {
+  now = { x, n, at: n, kid: null }; history.replaceState(null, "", `#${x.id}/${x.worlds[n].id}`);
+  $("right").classList.add("show"); $("right").scrollTop = 0;
+  story(); live();
+}
+function visit(n) { now.at = n; now.kid = null; live(); }
+
+// ---------- its path ----------
+let legOpen = null;
+function legs(x, n) {
+  const out = [];
+  for (const i of x.worlds[n].way) { const g = x.worlds[i].g, last = out[out.length - 1]; if (last && g >= 0 && last.g === g) last.ids.push(i); else out.push({ g, ids: [i] }); }
+  return out;
+}
+function story() {
+  const x = now.x, w = x.worlds[now.n], L = legs(x, now.n), box = $("story"), steps = w.way.length - 1, agents = L.filter(l => l.g >= 0);
+  const path = el("div", { class: "path" }), brood = el("div");
+  L.forEach(l => {
+    const g = l.g >= 0 ? x.groups[l.g] : null, kin = g && g.kin !== null;
+    const who = el(kin ? "button" : "div", { class: "who", ...(kin ? { onclick: () => openLeg(l, leg, brood), title: "Show everything bred here" } : {}) }, el("b", { text: g ? g.label : x.worlds[l.ids[0]].n || (x.worlds[l.ids[0]].p < 0 ? "Starting world" : "") }));
+    const leg = el("div", { class: "leg" }, el("div", { class: "steps" }, ...l.ids.map(i => thumb(x, i, { onclick: () => visit(i) }))), who, g && g.prompt ? el("q", { text: g.prompt }) : null);
+    l.leg = leg; path.append(leg);
+  });
+  const later = (w.later || []), made = later.slice(0, 40);
+  const parts = [el("h2", { text: "How it came about" }), el("p", { class: "sub", text: steps ? `${many(steps, "step", "steps")} from the starting world${agents.length ? `, by ${many(agents.length, x.ask ? "agent" : "visit", x.ask ? "agents" : "visits")}` : ""}. Click any of them to run it.${agents.length ? ` Click ${x.ask ? "an agent" : "a visit"}'s name to see everything it bred.` : ""}` : "A starting world: nothing came before it." }), path, brood];
+  if (later.length) parts.push(el("h2", { text: "What was made from it" }), el("p", { class: "sub", text: many(later.length, "kept world builds", "kept worlds build") + " directly on it." }), el("div", { class: "strip" }, ...made.map(n => thumb(x, n))));
+  const near = el("div"); parts.push(near);
+  box.replaceChildren(...parts);
+  path.scrollLeft = path.scrollWidth;
+  const last = L[L.length - 1]; if (last.g >= 0 && x.groups[last.g].kin !== null) openLeg(last, last.leg, brood); else legOpen = null;
+  closest(x, now.n, near);
+}
+async function openLeg(l, leg, box) {
+  const x = now.x, g = x.groups[l.g], n0 = now.n; legOpen = l.g;
+  document.querySelectorAll(".leg").forEach(e => e.classList.toggle("open", e === leg));
+  const k = await get(`data/${x.id}/k${g.kin}.json`); if (now.n !== n0 || now.x !== x || legOpen !== l.g) return;
+  const url = `data/${x.id}/k${g.kin}.webp`, wide = Math.max(...k.rows.map(r => r.ids.length));
+  const head = g.prompt ? [el("div", { text: `${g.label} was asked about every child:` }), el("p", { class: "ask", text: (x.ask || "{T}").replace("{T}", g.prompt) })] : [el("div", { text: `${g.label}: one child was picked at random each time.` }), el("p", { class: "ask" })];
+  const rows = k.rows.map((r, y) => el("div", { class: "gen" }, ...r.ids.map((id, c) => {
+    const n = x.at.get(id), t = sprite(el("button", { class: "t" + (r.junk[c] ? " junk" : ""), title: id, "aria-label": `Child ${id}`, onclick: () => { if (n !== undefined) visit(n); else { now.kid = { id, rule: r.rules[c] }; live(); } } }), url, wide, k.rows.length, c, y);
+    return el("div", { class: "kid" + (r.pick === c ? " pick" : "") }, t, el("i", { text: r.junk[c] ? "junk" : r.fit && r.fit[c] !== null ? r.fit[c] + "%" : r.pick === c ? "picked" : "\u00a0" }));
+  })));
+  box.replaceChildren(el("div", { class: "brood" }, ...head, ...rows, el("p", { class: "ask", text: `${k.rows.length} generations, top to bottom. Green: the child that was bred on.${x.ask ? " The number is how likely the agent's yes was." : ""} Children without a saved state are grown from the beginning when you click them, which takes longer.` })));
+  mark();
+}
+async function closest(x, n, box) {
+  const id = (INDEX.compares.find(c => c.of.includes(x.id)) || {}).id; if (!id) return;
+  const c = C[id] || (C[id] = await get(`data/compare-${id}.json`)), s = c.of.indexOf(x.id), N = (c.near[s] || {})[n]; if (!N) return;
+  const X = await Promise.all(c.of.map(load)); if (now.x !== x || now.n !== n) return;
+  box.replaceChildren(el("h2", { text: "Closest in the other searches" }), el("p", { class: "sub", text: "By the same picture model as in Compare." }), el("div", { class: "strip" }, ...N.map((v, k) => v && el("figure", {}, thumb(X[k], v[0]), `${X[k].name}: ${v[1] <= c.reach ? "a look-alike" : "not very close"}`))));
+}
+
+// ---------- controls ----------
+$("pause").onclick = () => setPause(!paused);
+$("again").onclick = () => now && live(false);
+$("born").onclick = () => now && live(true);
+$("close").onclick = () => { $("right").classList.remove("show"); setPause(true); };
+$("size").oninput = e => { size = +e.target.value; };
+$("zoom").onclick = e => { const b = e.target.closest("button"); if (b) { press($("zoom"), b); close = b.dataset.z === "1"; frame(); } };
+$("chip").onclick = e => { const b = e.target.closest("button"); if (b && engine) { press($("chip"), b); engine.useChip(b.dataset.c === "1"); } };
+const view = $("view"), cur = $("cursor"); let down = false, last = 0;
+const at = e => { const r = view.getBoundingClientRect(); return [(e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height]; };
+const show = e => { if (!engine || !brush) return; const [x, y] = at(e), d = 200 * engine.radius(size); cur.hidden = false; cur.style.cssText = `left:${100 * x}%;top:${100 * y}%;width:${d}%;height:${d}%`; };
+view.onpointerdown = e => { if (!engine || !brush || e.button) return; e.preventDefault(); view.setPointerCapture(e.pointerId); down = true; last = performance.now(); show(e); engine.brush(brush, ...at(e), size, true); };
+view.onpointermove = e => { show(e); if (down && performance.now() - last > 45) { last = performance.now(); engine.brush(brush, ...at(e), size, false); } };
+view.onpointerup = view.onpointercancel = () => { down = false; };
+view.onpointerleave = () => { cur.hidden = true; };
+document.onkeydown = e => {
+  if (!now || /SELECT|INPUT/.test(e.target.tagName) || e.metaKey || e.ctrlKey || e.altKey) return;
+  const w = now.x.worlds[now.n].way, i = w.indexOf(now.at);
+  if (e.key === " " && e.target.tagName !== "BUTTON") { e.preventDefault(); setPause(!paused); }
+  else if (e.key === "ArrowLeft" && i > 0) { e.preventDefault(); visit(w[i - 1]); }
+  else if (e.key === "ArrowRight" && i >= 0 && i < w.length - 1) { e.preventDefault(); visit(w[i + 1]); }
+};
+
+(async () => {
+  INDEX = await get("data/index.json");
+  const T = [...INDEX.experiments.map(e => [`e:${e.id}`, e.name]), ...INDEX.compares.map(c => [`c:${c.id}`, c.name])];
+  $("tabs").append(...T.map(([k, n]) => el("button", { "data-k": k, text: n, "aria-pressed": "false", onclick: () => open(k) })));
+  const [id, w] = decodeURIComponent(location.hash.slice(1)).split("/"), e = INDEX.experiments.find(e => e.id === id) || INDEX.experiments[0];
+  const x = await load(e.id), n = x.at.get(w);
+  await open(`e:${e.id}`);
+  if (n !== undefined) choose(x, n);
+  else if (innerWidth > 980) { const k = x.sorts.length ? x.sorts[0][0] : null; choose(x, k ? [...x.kept].sort((a, b) => x.worlds[b][k] - x.worlds[a][k])[0] : x.kept[0]); }
+})().catch(fail);
+</script>
+</body>
+</html>

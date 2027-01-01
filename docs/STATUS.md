@@ -95,6 +95,9 @@ crowd's later worlds have 6.5 agents' visits behind them (first crowd: 1.65), ra
 (299 and 300), Felix would keep more of them (78% against 62%), 1.27 times random's finds where 1.5 was needed. One run each, one rater. Open: whether breeding matters or the crowd is only a
 good filter. `scripts/long_view.py` makes a page that shows every world's evolution.
 
+**Seeing it:** `scripts/world_viewer.py` opens the world viewer (`web/worlds`): a gallery per search, any world running live with brushes that add, delete or shuffle matter, its path
+back to the starting world with the agents' tastes, and the searches side by side by kind of look. `scripts/world_pack.py` makes its files from finished runs.
+
 ## Lead 3: AI agents in richer worlds (idea)
 **Idea:** add more kinds of matter, which adds kernels by itself (4 kinds need 16, 6 need 36). At some point nobody can build such a world by hand and random
 search may stop working, but many agents can try tens of thousands of times.
@@ -131,5 +134,5 @@ kinds of matter can already do the target. That last one is the fair opponent.
 ## Running things
 - GPU runs are on Colab: `colab/library.ipynb` (word library, crowd, yardstick, pilot; section 20 is the newest) and `colab/mace.ipynb` (older runs and lead 1).
 - Lead 1: `asal_target.py`, `nca_target.py`, `gif_target.py`, `count_judge.py`. Lead 2: `taste_read.py`, `taste_search.py`, `taste_audit.py`,
-  `beyond_random.py`, `goal_read.py`, `breed_pays.py`, `breed_audit.py`, `outside.py`, `long_crowd.py`, `long_audit.py`, `long_score.py`, `long_view.py`. Lead 3 has no code here yet. The README's table covers the shared code in `src/lenia/`.
+  `beyond_random.py`, `goal_read.py`, `breed_pays.py`, `breed_audit.py`, `outside.py`, `long_crowd.py`, `long_audit.py`, `long_score.py`, `long_view.py`, `world_pack.py`, `world_viewer.py`. Lead 3 has no code here yet. The README's table covers the shared code in `src/lenia/`.
 - Every script's docstring lists its commands and an offline dry run. Most read earlier runs from `runs/`; ask Felix for the folders you need.
