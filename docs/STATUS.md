@@ -8,7 +8,7 @@ Google Drive), not from this repo. Most rest on one run per method and one human
 | Lead | State |
 |---|---|
 | 1. Mimic a real biological process | **stuck**: no idea yet that clearly improves on the baseline |
-| 2. Picbreeder with cellular automata | **active**: a pilot says breeding pays a little, but not clearly because of the tastes; a larger, Picbreeder-like crowd has run and is being judged |
+| 2. Picbreeder with cellular automata | **active**: a pilot says breeding pays a little, but not clearly because of the tastes; a larger, Picbreeder-like crowd beat random picking blind, 28 of 30, but isn't shown to reach new places |
 | 3. AI agents searching richer worlds (more kinds of matter) | **idea**: no search designed or run |
 
 ## The shared setup
@@ -87,10 +87,13 @@ runs, 6,464 worlds each from the same start: the count passes its checks. **The 
 2). **Illumination has 23 that neither random run has,** so it is the harder opponent. Its stronger mutation alone doesn't explain that (12-30): random picking with
 the same mutation has 2. It does reach about twice as many outside worlds as gentle random picking, but scattered ones.
 
-**The longer crowd (run 12-30, being judged).** `scripts/long_crowd.py`: 100 tastes, 500 visits, each one agent breeding 4 generations of 8 from a world that others may
+**The longer crowd (run 12-30, judged 12-31).** `scripts/long_crowd.py`: 100 tastes, 500 visits, each one agent breeding 4 generations of 8 from a world that others may
 have worked on. Beside it the same with random choices, then illumination, all from the same 62 clean starting worlds, 16,000 bred worlds each. Two blind tests: are its
 worlds better than random picking's, and does it find worlds worth keeping that lie outside everything the other two bred (`scripts/long_score.py`)? The run kept its rules; the
 crowd's later worlds have 6.5 agents' visits behind them (first crowd: 1.65), random picking's 5.3.
+**Result: the crowd's sheets ranked above random picking's on 28 of 30 blind screens (21 needed). The second test missed:** its worlds outside the others' are no more than random's
+(299 and 300), Felix would keep more of them (78% against 62%), 1.27 times random's finds where 1.5 was needed. One run each, one rater. Open: whether breeding matters or the crowd is only a
+good filter. `scripts/long_view.py` makes a page that shows every world's evolution.
 
 ## Lead 3: AI agents in richer worlds (idea)
 **Idea:** add more kinds of matter, which adds kernels by itself (4 kinds need 16, 6 need 36). At some point nobody can build such a world by hand and random
@@ -126,7 +129,7 @@ kinds of matter can already do the target. That last one is the fair opponent.
 - **One failed test doesn't settle an idea.** Say whether something failed or was too small to tell.
 
 ## Running things
-- GPU runs are on Colab: `colab/library.ipynb` (word library, crowd, yardstick, pilot; section 19 is the current one) and `colab/mace.ipynb` (older runs and lead 1).
+- GPU runs are on Colab: `colab/library.ipynb` (word library, crowd, yardstick, pilot; section 20 is the newest) and `colab/mace.ipynb` (older runs and lead 1).
 - Lead 1: `asal_target.py`, `nca_target.py`, `gif_target.py`, `count_judge.py`. Lead 2: `taste_read.py`, `taste_search.py`, `taste_audit.py`,
-  `beyond_random.py`, `goal_read.py`, `breed_pays.py`, `breed_audit.py`, `outside.py`, `long_crowd.py`, `long_audit.py`, `long_score.py`. Lead 3 has no code here yet. The README's table covers the shared code in `src/lenia/`.
+  `beyond_random.py`, `goal_read.py`, `breed_pays.py`, `breed_audit.py`, `outside.py`, `long_crowd.py`, `long_audit.py`, `long_score.py`, `long_view.py`. Lead 3 has no code here yet. The README's table covers the shared code in `src/lenia/`.
 - Every script's docstring lists its commands and an offline dry run. Most read earlier runs from `runs/`; ask Felix for the folders you need.
